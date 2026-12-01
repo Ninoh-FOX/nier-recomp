@@ -1,3 +1,5 @@
+#include <atomic>
+
 // Funciones de los objetos de estado de NVN y su traducción a Vulkan (ver state.h).
 
 #include "nnsdk/nvn/state.h"
@@ -135,7 +137,11 @@ void nvnColorStateSetBlendEnable(ColorState* s, int index, bool enable) {
         s->blend_enable &= ~(1u << index);
 }
 void nvnColorStateSetLogicOp(ColorState* s, int op) { s->logic_op = op; }
-void nvnColorStateSetAlphaTest(ColorState* s, int func) { s->alpha_test = func; }
+void nvnColorStateSetAlphaTest(ColorState* s, int func) {
+    static std::atomic<unsigned> seen{0};  // DEPURACIÓN: ¿usa el juego algo que no se aplica?
+    if (func != 8 && func >= 0 && func < 32 && !(seen.fetch_or(1u << func) >> func & 1)) NVN_LOG("NO APLICADO: alpha test %d\n", func);
+    s->alpha_test = func;
+}
 
 // --- Máscara de canales ---
 void nvnChannelMaskStateSetDefaults(ChannelMaskState* s) { s->masks = 0xFFFFFFFF; }
@@ -174,7 +180,12 @@ void nvnPolygonStateSetDefaults(PolygonState* s) {
 void nvnPolygonStateSetCullFace(PolygonState* s, int face) { s->cull_face = face; }
 void nvnPolygonStateSetFrontFace(PolygonState* s, int face) { s->front_face = face; }
 void nvnPolygonStateSetPolygonMode(PolygonState* s, int mode) { s->polygon_mode = mode; }
-void nvnPolygonStateSetPolygonOffsetEnables(PolygonState* s, int enables) { s->offset_enables = enables; }
+void nvnPolygonStateSetPolygonOffsetEnables(PolygonState* s, int enables) {
+    static std::atomic<unsigned> seen{0};
+    const unsigned e = static_cast<unsigned>(enables) & 31;
+    if (e && !(seen.fetch_or(1u << e) >> e & 1)) NVN_LOG("NO APLICADO: polygon offset enables %d\n", enables);
+    s->offset_enables = enables;
+}
 
 // --- Multisample ---
 void nvnMultisampleStateSetDefaults(MultisampleState* s) {

@@ -1,5 +1,8 @@
 #include "nnsdk/nvn/vk.h"
 
+#include "nnsdk/runtime.h"
+#include <algorithm>
+#include <atomic>
 #include <unistd.h>
 
 #include <cstring>
@@ -22,8 +25,28 @@ const char* vk_result_name(VkResult r) {
         case VK_ERROR_SURFACE_LOST_KHR: return "VK_ERROR_SURFACE_LOST_KHR";
         case VK_ERROR_OUT_OF_DATE_KHR: return "VK_ERROR_OUT_OF_DATE_KHR";
         case VK_SUBOPTIMAL_KHR: return "VK_SUBOPTIMAL_KHR";
+        case VK_ERROR_DEVICE_LOST: return "VK_ERROR_DEVICE_LOST";
+        case VK_ERROR_UNKNOWN: return "VK_ERROR_UNKNOWN";
         default: return "VkResult desconocido";
     }
+}
+
+// Un envío o una espera fallidos: lo siguiente son fences que nadie señala y memoria que no se puede reutilizar. Se apunta
+// (no se deshace) y se sale por excepción: suelta los candados por el camino y se recoge en las entradas de la cola
+// (SubmitQueue, executor.cpp). Desde ahí no se manda ni se da por acabado nada más, y las esperas del juego vuelven con fallo:
+// así puede llegar a su Commit. El hilo que atiende a Android (pump) cierra cuando la puerta de la partida lo permite.
+namespace {
+std::atomic<bool> g_gpu_failed{false};
+}
+bool gpu_failed() { return g_gpu_failed.load(std::memory_order_acquire); }
+void gpu_fatal(VkResult r, const char* where) {
+    if (!g_gpu_failed.exchange(true)) {
+        if (auto* w = nnsdk::host().window_state) w->gpu_failed = true;  // antes que el registro: el cierre no depende de él
+        char b[160];
+        const int n = snprintf(b, sizeof b, "[nvn] la GPU ha fallado (%s): %d %s\n", where, static_cast<int>(r), vk_result_name(r));
+        if (n > 0) (void)!write(STDOUT_FILENO, b, std::min<size_t>(n, sizeof b - 1));
+    }
+    throw GpuFailed{};
 }
 
 namespace {
@@ -90,7 +113,7 @@ void probe_limits(VkContext& c) {
     for (VkDeviceMemory m : mems) vkFreeMemory(c.device, m, nullptr);
 }
 
-bool create(VkContext& c) {
+bool create(VkContext& c, bool want_turnip) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "NieR port";
     app.apiVersion = VK_API_VERSION_1_1;
@@ -114,6 +137,19 @@ bool create(VkContext& c) {
     vkEnumeratePhysicalDevices(c.instance, &count, gpus.data());
     c.gpu = gpus[0];
     vkGetPhysicalDeviceProperties(c.gpu, &c.props);
+    {
+        VkPhysicalDeviceDriverPropertiesKHR dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &dp;
+        vkGetPhysicalDeviceProperties2(c.gpu, &p2);
+        const bool turnip = dp.driverID == VK_DRIVER_ID_MESA_TURNIP;
+        set_turnip_active(turnip);
+        NVN_LOG("DRIVER EFECTIVO: %s (id %d, %s %s)\n", turnip ? "Turnip" : "de serie", dp.driverID, dp.driverName, dp.driverInfo);
+        if (want_turnip && !turnip) return false;
+        // Este PurpleVK declara 33,11 ns por tick; medido son 52,083 (19,2 MHz). Solo ese valor se corrige.
+        if (turnip && strstr(c.props.deviceName, "PurpleVK") && c.props.limits.timestampPeriod > 33.0f && c.props.limits.timestampPeriod < 33.2f)
+            c.props.limits.timestampPeriod = 1e9f / 19.2e6f;
+    }
     {
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &c.subgroup;
@@ -157,10 +193,16 @@ bool create(VkContext& c) {
     qci.queueCount = 1;
     qci.pQueuePriorities = &priority;
     std::vector<const char*> device_ext = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char* data_dir = getenv("NIER_DATA");
+    const bool turnip_store = data_dir && access((std::string(data_dir) + "/turnip_sin_store_ops").c_str(), F_OK) != 0;
     // Opcionales: STORE_OP_NONE (Qualcomm) para no guardar los adjuntos que un pase no escribe (ver el ejecutor).
     for (const VkExtensionProperties& e : exts)
         if (strcmp(e.extensionName, VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_QCOM_RENDER_PASS_STORE_OPS_EXTENSION_NAME);
+            c.store_op_none = true;
+        } else if (using_turnip() && turnip_store && strcmp(e.extensionName, "VK_EXT_load_store_op_none") == 0) {
+            // La equivalente en Turnip: VK_ATTACHMENT_STORE_OP_NONE_EXT vale lo mismo que el de QCOM.
+            device_ext.push_back("VK_EXT_load_store_op_none");
             c.store_op_none = true;
         } else if (strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0) {
             device_ext.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
@@ -189,6 +231,7 @@ bool create(VkContext& c) {
     for (uint32_t k = 0; k < c.memory.memoryHeapCount; k++)
         NVN_LOG("memoria: heap %u de %llu MB, flags 0x%x\n", k, static_cast<unsigned long long>(c.memory.memoryHeaps[k].size >> 20),
                 c.memory.memoryHeaps[k].flags);
+    c.image_cube_array = features.imageCubeArray;
     NVN_LOG("features: ASTC %d, BC %d, ETC2 %d, geometry %d, tess %d, anisotropía %d, escrituras en vértice %d y fragmento %d\n",
             features.textureCompressionASTC_LDR, features.textureCompressionBC, features.textureCompressionETC2,
             features.geometryShader, features.tessellationShader, features.samplerAnisotropy,
@@ -239,7 +282,16 @@ VkContext* vk() {
     static VkContext context;
     static bool ok = false;
     static std::once_flag once;
-    std::call_once(once, [] { ok = create(context); });
+    std::call_once(once, [] { 
+        ok = load_vulkan(true) && create(context, true);
+        if (!ok) {
+            NVN_LOG("sin Turnip: driver de serie\n");
+            if (context.instance) vkDestroyInstance(context.instance, nullptr);  // con la tabla del primer loader
+            context = VkContext{};
+            set_turnip_active(false);
+            ok = load_vulkan(false) && create(context, false);
+        }
+    });
     return ok ? &context : nullptr;
 }
 

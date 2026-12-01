@@ -10,9 +10,38 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > Square Enix, PlatinumGames. All trademarks belong to their owners. This repository contains **no game code and no game assets**. To use
 > it you need a copy of the game that you bought, with its files extracted on your own console.
 
+> ## This is a fork
+> Modified version of [IamWilmar/nier-recomp](https://github.com/IamWilmar/nier-recomp) v1.5.0 (commit `29fcdc1`), by
+> Ninoh-FOX, December 2026, aimed at the **Retroid Pocket 5**. All credit for the port goes to its author; please report
+> problems of this build here, not there. Download: [releases of this fork](https://github.com/Ninoh-FOX/nier-recomp/releases).
+>
+> **What changes**
+> - Lighting, shadows and tone: the game's lighting data (`rom:/Enlighten`) is found and loaded.
+> - Opus sound effects (they were silent); enemy bullets are drawn filled.
+> - Own Turnip driver (Mesa 26.2.8 + patch) in the APK, used on the Retroid Pocket 5. On KGSL a zero-timeout fence poll
+>   waited for the GPU to finish; with the fix the factory goes from about 24-27 to 30 fps on average.
+> - Render-finished semaphore per swapchain image, safer resource destruction and swapchain creation.
+> - Pausing with HOME really pauses; pressing Back twice closes the game.
+>
+> **Measured** (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no `registro`): 29.9-30.1 fps on average in ten
+> runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang in those ten runs.
+>
+> **Known limits**
+> - Some unevenness of frame pacing, as measured above.
+> - An earlier build with this driver had one recovered GPU hang whose cause is unknown; none seen since.
+> - A horizontal orange streak in the flight section has not been compared with the original.
+> - Frame generation (LSFG) was not tested with this driver.
+> - If recreating the swapchain fails when coming back from the background, the screen can stay black.
+> - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
+> - The *update notices* still look at the original project. This APK has a different signature: to change from one to
+>   the other you must uninstall first. Game files and saves live in your own folder and are not removed by that, but
+>   make a backup first.
+>
+> **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices.
+
 ## Status
 
-**Release 1.3.0 — playable.** The whole opening, the factory and the City Ruins open world run at a locked
+*(From the original project.)* **Release 1.3.0 — playable.** The whole opening, the factory and the City Ruins open world run at a locked
 30 fps, upscaled from the game's dynamic 720p to 1080p with AMD FSR 1, with anisotropic filtering.
 
 - Optional frame generation to ~60 fps (see *Options*), off by default.
@@ -57,7 +86,7 @@ about the app itself are always welcome in the issues; just please don't share o
 
 ## Install and first run
 
-1. Download `nierport-vX.Y.Z.apk` from the [latest release](https://github.com/IamWilmar/nier-recomp/releases/latest) (or build
+1. Download `nierport-vX.Y.Z.apk` from the [latest release](https://github.com/Ninoh-FOX/nier-recomp/releases/latest) (or build
    it yourself, below) and install it on the device.
 2. Copy your extracted game folders to the device, anywhere you like (for example one folder `NieR` with the ExeFS
    and RomFS folders inside).
@@ -82,7 +111,7 @@ may stutter while its shaders are translated and compiled; they are cached for t
 - **Save report** (settings panel): writes a folder `reports/<date>/` into the game folder with the log, a screenshot of
   the moment you opened the panel, the frame times of the last seconds and basic device information (model, Android
   version, memory). Nothing is sent anywhere. To report a problem, open an
-  [issue](https://github.com/IamWilmar/nier-recomp/issues) and attach those files (look at them first: the log contains the
+  [issue](https://github.com/Ninoh-FOX/nier-recomp/issues) and attach those files (look at them first: the log contains the
   names of your folders).
 - **Update notices** (settings panel, on by default): about eight seconds after the game starts, the app asks GitHub's
   public API which release is the latest (a single request, without an account; nothing about you or your game is sent).
@@ -123,11 +152,12 @@ are mostly in Spanish.
 
 ## Building
 
-Requirements (macOS or Linux): Android SDK with **NDK 28.2.13676358**, build-tools 35.0.0 and platform android-33; a JDK
-(17 or newer); CMake ≥ 3.22; Python 3; git, curl and zip.
+Requirements (Linux): Android SDK with **NDK 29.0.14206865**, build-tools 36.0.0 and platform android-36; a JDK
+(17 or newer); CMake ≥ 3.22; Python 3 (with mako, packaging and yaml); meson, ninja, bison, flex, git, curl and zip.
 
 ```bash
 tools/setup.sh       # once: fetches the pinned third-party sources (Eden's shader recompiler, sirit, fmt, Boost…)
+tools/build_turnip.sh  # once: downloads, patches and builds the Turnip driver
 tools/build_apk.sh   # builds build/nierport.apk
 adb install -r build/nierport.apk
 ```
@@ -152,6 +182,12 @@ components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY
 
 ## En español
 
+**Esto es un fork** de IamWilmar/nier-recomp v1.5.0 para la Retroid Pocket 5: luces, sombras y tono corregidos, efectos
+de sonido Opus, balas rellenas, driver Turnip propio (~30 fps de media en la fábrica, en Fácil, con un 0,7-14,8 % de
+fotogramas de más de 40 ms), HOME pausa de verdad y Atrás dos veces cierra. La firma es distinta de la del original: hay
+que desinstalar antes de cambiar de una APK a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los
+límites conocidos están en la nota del principio.
+
 Port nativo para Android de la versión de consola de **NieR:Automata The End of YoRHa Edition**. El código ARM64 del juego corre directo en la
 CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobre Vulkan.
 
@@ -159,7 +195,7 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   carpetas normales. Salen de tu propia copia: si tu consola tiene firmware modificado, sus herramientas homebrew los
   extraen. La app solo lee esas carpetas y te dice qué falta si algo no está. Este repositorio no tiene código ni
   archivos del juego.
-- Descarga la APK de [Releases](https://github.com/IamWilmar/nier-recomp/releases/latest) e instálala. Copia esas carpetas al
+- Descarga la APK de [Releases](https://github.com/Ninoh-FOX/nier-recomp/releases/latest) e instálala. Copia esas carpetas al
   dispositivo, abre la app, dale el permiso de archivos, elige la carpeta y pulsa *Iniciar juego*.
   Las partidas y la caché de shaders se guardan en esa misma carpeta.
 - Hecho exclusivamente para la Retroid Pocket 5 y la Retroid Pocket Flip 2 (Snapdragon 865, Adreno 650): todo está
@@ -171,7 +207,7 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   carpeta. Con la carpeta ya elegida, la app abre el juego directamente.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del
   aparato van a `reports/` dentro de la carpeta del juego, sin enviarse a ningún sitio; para avisar de un fallo, abre un
-  [issue](https://github.com/IamWilmar/nier-recomp/issues) y adjúntalos. Y los *avisos de versión* (encendidos de serie): al
+  [issue](https://github.com/Ninoh-FOX/nier-recomp/issues) y adjúntalos. Y los *avisos de versión* (encendidos de serie): al
   abrir el juego, la app pregunta a la API pública de GitHub cuál es la última release (una sola petición, sin cuenta ni
   datos tuyos) y, si hay una más nueva, lo avisa y *Descargar* abre su página. Apagados, la app no usa la red.
 - Proyecto de fans, gratis (las donaciones son opcionales y no desbloquean nada), sin relación con el fabricante de la consola ni

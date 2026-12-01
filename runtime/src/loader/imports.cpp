@@ -121,6 +121,11 @@ void* nnsdk_symbol(const char* name) {
 }
 
 uint64_t resolve_import(const ElfSym& s, const Module* sdk) {
+    if (s.name == "fopen")  // la de bionic no entiende "rom:/…" (ver nnsdk_fopen)
+        if (void* p = nnsdk_symbol("nnsdk_fopen")) {
+            g_counts.nnsdk++;
+            return reinterpret_cast<uint64_t>(p);
+        }
     if (void* p = nnsdk_symbol(s.name.c_str())) {
         g_counts.nnsdk++;
         return reinterpret_cast<uint64_t>(p);

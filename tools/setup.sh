@@ -26,6 +26,13 @@ if [ ! -d "$TP/eden" ]; then
 fi
 # Same versions as Eden's cpmfile.json.
 clone fmt https://github.com/fmtlib/fmt.git 12.1.0
+clone opus https://github.com/xiph/opus.git v1.6.1
+# libadrenotools (with liblinkernsbypass, its submodule): loads the Turnip driver of the APK.
+if [ ! -d "$TP/adrenotools" ]; then
+  git clone -q https://github.com/bylaws/libadrenotools "$TP/adrenotools"
+  git -C "$TP/adrenotools" checkout -q 8fae8ce254dfc1344527e05301e43f37dea2df80
+  git -C "$TP/adrenotools" submodule update -q --init
+fi
 clone sirit https://github.com/eden-emulator/sirit.git v1.0.5
 clone SPIRV-Headers https://github.com/KhronosGroup/SPIRV-Headers.git vulkan-sdk-1.4.341.0
 # sirit expects SPIRV-Headers as a submodule in externals/.

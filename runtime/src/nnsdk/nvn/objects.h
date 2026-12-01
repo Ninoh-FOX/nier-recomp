@@ -98,6 +98,7 @@ static_assert(sizeof(SamplerDesc) <= 96);
 struct Sampler {
     SamplerDesc desc{};
     VkSampler vk = VK_NULL_HANDLE;
+    VkSampler vk_flat = VK_NULL_HANDLE;  // sin el anisotrópico forzado: texturas de un nivel
 };
 
 struct TexturePoolEntry {
@@ -144,6 +145,7 @@ struct Window {
     VkExtent2D extent{};
     VkFormat format = VK_FORMAT_UNDEFINED;  // el del swapchain (el HUD lo necesita)
     std::vector<VkImage> images;
+    std::vector<VkSemaphore> rendered;  // uno por imagen: solo al readquirirla se sabe que la presentación consumió su espera
     int next_texture = 0;
     uint64_t presented = 0;
 };

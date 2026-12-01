@@ -35,13 +35,14 @@ struct WindowBuilder {
 constexpr int kPresentSlots = 3;
 struct PresentSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
+    VkSemaphore acquired = VK_NULL_HANDLE;
     VkFence done = VK_NULL_HANDLE;
 };
 struct Presenter {
     VkCommandPool pool = VK_NULL_HANDLE;
     PresentSlot slots[kPresentSlots];
     int next = 0;
+    bool ready = false;  // pool y todos los slots creados
 };
 
 Presenter g_presenter;
@@ -49,21 +50,44 @@ Presenter g_presenter;
 // kPresentSlots frames o a una imagen del swapchain no para a los hilos del juego ni a una reproducción.
 std::mutex g_present_mutex;
 
-bool create_swapchain(nvn::Window& w) {
+// Suelta el swapchain, la superficie y sus semáforos. Con la cola ya terminada si se presentó algo.
+void destroy_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
-    if (!c) return false;
+    if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
+    if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
+    w.swapchain = VK_NULL_HANDLE;
+    w.surface = VK_NULL_HANDLE;
+    for (VkSemaphore s : w.rendered)
+        if (s) vkDestroySemaphore(c->device, s, nullptr);
+    w.rendered.clear();
+    w.images.clear();
+}
+
+// Si falla, no deja nada a medias y no lanza: quien llama decide (al iniciar, la entrada de NVN; al volver, el presentador).
+VkResult create_swapchain(nvn::Window& w) {
+    nvn::VkContext* c = nvn::vk();
+    if (!c) return VK_ERROR_INITIALIZATION_FAILED;
+    const auto fail = [&](VkResult r, const char* where) {
+        NVN_LOG("%s: %s\n", where, nvn::vk_result_name(r));
+        destroy_swapchain(w);
+        return r;
+    };
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     sci.window = static_cast<ANativeWindow*>(w.native_window);
     if (VkResult r = vkCreateAndroidSurfaceKHR(c->instance, &sci, nullptr, &w.surface); r != VK_SUCCESS) {
-        NVN_LOG("vkCreateAndroidSurfaceKHR: %s\n", nvn::vk_result_name(r));
-        return false;
+        w.surface = VK_NULL_HANDLE;
+        return fail(r, "vkCreateAndroidSurfaceKHR");
     }
     VkSurfaceCapabilitiesKHR caps;
-    vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->gpu, w.surface, &caps);
+    if (const VkResult r = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->gpu, w.surface, &caps); r != VK_SUCCESS)
+        return fail(r, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
     uint32_t count = 0;
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->gpu, w.surface, &count, nullptr);
+    if (const VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(c->gpu, w.surface, &count, nullptr); r != VK_SUCCESS || !count)
+        return fail(r != VK_SUCCESS ? r : VK_ERROR_INITIALIZATION_FAILED, "vkGetPhysicalDeviceSurfaceFormatsKHR");
     std::vector<VkSurfaceFormatKHR> formats(count);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(c->gpu, w.surface, &count, formats.data());
+    if (const VkResult r = vkGetPhysicalDeviceSurfaceFormatsKHR(c->gpu, w.surface, &count, formats.data()); r < 0 || !count)
+        return fail(r < 0 ? r : VK_ERROR_INITIALIZATION_FAILED, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    formats.resize(count);
     VkSurfaceFormatKHR format = formats[0];
     for (const VkSurfaceFormatKHR& f : formats)
         if (f.format == VK_FORMAT_R8G8B8A8_UNORM) format = f;
@@ -94,34 +118,64 @@ bool create_swapchain(nvn::Window& w) {
     info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
     info.clipped = VK_TRUE;
     if (VkResult r = vkCreateSwapchainKHR(c->device, &info, nullptr, &w.swapchain); r != VK_SUCCESS) {
-        NVN_LOG("vkCreateSwapchainKHR: %s\n", nvn::vk_result_name(r));
-        return false;
+        w.swapchain = VK_NULL_HANDLE;
+        return fail(r, "vkCreateSwapchainKHR");
     }
-    vkGetSwapchainImagesKHR(c->device, w.swapchain, &count, nullptr);
+    if (const VkResult r = vkGetSwapchainImagesKHR(c->device, w.swapchain, &count, nullptr); r != VK_SUCCESS || !count)
+        return fail(r != VK_SUCCESS ? r : VK_ERROR_INITIALIZATION_FAILED, "vkGetSwapchainImagesKHR");
     w.images.resize(count);
-    vkGetSwapchainImagesKHR(c->device, w.swapchain, &count, w.images.data());
+    if (const VkResult r = vkGetSwapchainImagesKHR(c->device, w.swapchain, &count, w.images.data()); r != VK_SUCCESS)
+        return fail(r, "vkGetSwapchainImagesKHR");
+    w.rendered.assign(count, VK_NULL_HANDLE);
+    for (VkSemaphore& s : w.rendered) {
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VkSemaphore made = VK_NULL_HANDLE;
+        if (const VkResult r = vkCreateSemaphore(c->device, &si, nullptr, &made); r != VK_SUCCESS)
+            return fail(r, "vkCreateSemaphore (presentador)");
+        s = made;
+    }
 
-    if (!g_presenter.pool) {
-        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
-        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
-        pci.queueFamilyIndex = c->queue_family;
-        vkCreateCommandPool(c->device, &pci, nullptr, &g_presenter.pool);
-        for (PresentSlot& slot : g_presenter.slots) {
-            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
-            ai.commandPool = g_presenter.pool;
-            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-            ai.commandBufferCount = 1;
-            vkAllocateCommandBuffers(c->device, &ai, &slot.cmd);
+    if (!g_presenter.ready) {
+        if (!g_presenter.pool) {
+            VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pci.queueFamilyIndex = c->queue_family;
+            VkCommandPool pool = VK_NULL_HANDLE;
+            if (const VkResult r = vkCreateCommandPool(c->device, &pci, nullptr, &pool); r != VK_SUCCESS)
+                return fail(r, "vkCreateCommandPool (presentador)");
+            g_presenter.pool = pool;  // cada handle se publica solo tras VK_SUCCESS
+        }
+        for (PresentSlot& slot : g_presenter.slots) {  // lo que ya esté creado (un intento anterior a medias) se queda
+            if (!slot.cmd) {
+                VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                ai.commandPool = g_presenter.pool;
+                ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                ai.commandBufferCount = 1;
+                VkCommandBuffer cmd = VK_NULL_HANDLE;
+                if (const VkResult r = vkAllocateCommandBuffers(c->device, &ai, &cmd); r != VK_SUCCESS)
+                    return fail(r, "vkAllocateCommandBuffers (presentador)");
+                slot.cmd = cmd;
+            }
             VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-            vkCreateSemaphore(c->device, &si, nullptr, &slot.acquired);
-            vkCreateSemaphore(c->device, &si, nullptr, &slot.rendered);
+            if (!slot.acquired) {
+                VkSemaphore s = VK_NULL_HANDLE;
+                if (const VkResult r = vkCreateSemaphore(c->device, &si, nullptr, &s); r != VK_SUCCESS)
+                    return fail(r, "vkCreateSemaphore (adquirir)");
+                slot.acquired = s;
+            }
             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
-            vkCreateFence(c->device, &fi, nullptr, &slot.done);
+            if (!slot.done) {
+                VkFence done = VK_NULL_HANDLE;
+                if (const VkResult r = vkCreateFence(c->device, &fi, nullptr, &done); r != VK_SUCCESS)
+                    return fail(r, "vkCreateFence (presentador)");
+                slot.done = done;
+            }
         }
+        g_presenter.ready = true;
     }
     NVN_LOG("swapchain %ux%u, %u imágenes, formato %d\n", w.extent.width, w.extent.height, count, format.format);
-    return true;
+    return VK_SUCCESS;
 }
 
 void barrier(VkCommandBuffer cmd, VkImage image, VkImageLayout from, VkImageLayout to) {
@@ -229,17 +283,15 @@ void follow_native_window(nvn::Window& w) {
     if (now != w.native_window || !w.swapchain) {
         {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
-            vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
+            if (const VkResult idle = vkQueueWaitIdle(c->queue); idle != VK_SUCCESS)  // lo presentado en la vieja, terminado antes de soltarla
+                nvn::gpu_fatal(idle, "vkQueueWaitIdle");
         }
-        if (w.swapchain) vkDestroySwapchainKHR(c->device, w.swapchain, nullptr);
-        if (w.surface) vkDestroySurfaceKHR(c->instance, w.surface, nullptr);
-        w.swapchain = VK_NULL_HANDLE;
-        w.surface = VK_NULL_HANDLE;
-        w.images.clear();
+        destroy_swapchain(w);
         w.native_window = now;
         if (now) {
-            const bool ok = create_swapchain(w);
-            NVN_LOG("ventana nueva: swapchain %s\n", ok ? "creado" : "sin crear");
+            const VkResult made = create_swapchain(w);
+            if (made == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(made, "swapchain de la ventana nueva");
+            NVN_LOG("ventana nueva: swapchain %s\n", made == VK_SUCCESS ? "creado" : "sin crear");
         } else {
             NVN_LOG("sin ventana (segundo plano): no se presenta\n");
         }
@@ -248,6 +300,7 @@ void follow_native_window(nvn::Window& w) {
 }
 
 void nvn::present(Window& w, int index) {
+    nvn::gpu_check();
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
     std::lock_guard present_lock(g_present_mutex);
@@ -290,22 +343,25 @@ void nvn::present(Window& w, int index) {
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
-    vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);  // el de hace kPresentSlots frames
+    if (const VkResult done = vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX); done != VK_SUCCESS)  // el de hace kPresentSlots frames
+        nvn::gpu_fatal(done, "fence del presentador");
     uint32_t image = 0;
     VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+        if (r == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(r, "vkAcquireNextImageKHR");
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
         return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
     }
-    vkResetFences(c->device, 1, &slot.done);
+    if (const VkResult reset = vkResetFences(c->device, 1, &slot.done); reset != VK_SUCCESS) nvn::gpu_fatal(reset, "vkResetFences (presentador)");
 
     // El blit lee la imagen de la textura: desde grabarlo hasta enviarlo, con el lock del ejecutor. Así, si el
     // juego la retira, se libera tras un envío del ejecutor posterior a este (va detrás en la cola).
     std::unique_lock executor_lock(executor_mutex());
+    nvn::gpu_check();
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(slot.cmd, 0);
-    vkBeginCommandBuffer(slot.cmd, &bi);
+    if (const VkResult reset = vkResetCommandBuffer(slot.cmd, 0); reset != VK_SUCCESS) nvn::gpu_fatal(reset, "vkResetCommandBuffer (presentador)");
+    if (const VkResult start = vkBeginCommandBuffer(slot.cmd, &bi); start != VK_SUCCESS) nvn::gpu_fatal(start, "vkBeginCommandBuffer (presentador)");
     {  // lo que pintaron los envíos anteriores (en vuelo, misma cola), visible para el blit
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -324,7 +380,7 @@ void nvn::present(Window& w, int index) {
     }
     hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    vkEndCommandBuffer(slot.cmd);
+    if (const VkResult end = vkEndCommandBuffer(slot.cmd); end != VK_SUCCESS) nvn::gpu_fatal(end, "vkEndCommandBuffer (presentador)");
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -334,16 +390,17 @@ void nvn::present(Window& w, int index) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &slot.cmd;
     si.signalSemaphoreCount = 1;
-    si.pSignalSemaphores = &slot.rendered;
+    si.pSignalSemaphores = &w.rendered[image];
     {
         std::lock_guard queue_lock(vk_queue_mutex());
-        vkQueueSubmit(c->queue, 1, &si, slot.done);
+        nvn::gpu_check();
+        if (const VkResult r = vkQueueSubmit(c->queue, 1, &si, slot.done); r != VK_SUCCESS) nvn::gpu_fatal(r, "envío del presentador");
     }
     executor_lock.unlock();
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &slot.rendered;
+    pi.pWaitSemaphores = &w.rendered[image];
     pi.swapchainCount = 1;
     pi.pSwapchains = &w.swapchain;
     pi.pImageIndices = &image;
@@ -362,7 +419,8 @@ void nvn::present(Window& w, int index) {
     }
     {
         std::lock_guard queue_lock(vk_queue_mutex());
-        vkQueuePresentKHR(c->queue, &pi);
+        nvn::gpu_check();
+        if (vkQueuePresentKHR(c->queue, &pi) == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(VK_ERROR_DEVICE_LOST, "vkQueuePresentKHR");
     }
     executor_lock.lock();  // el frame del ejecutor y sus volcados
     debug_dump_frame(t);
@@ -403,7 +461,13 @@ nvn::Boolean nvnWindowInitialize(void* window, const WindowBuilder* b) {
     w.present_interval = b->present_interval;
     NVN_LOG("ventana con intervalo de presentación %d\n", w.present_interval);
     w.textures.assign(b->textures, b->textures + b->texture_count);
-    return create_swapchain(w) ? 1 : 0;
+    VkResult made;
+    {
+        std::lock_guard present_lock(g_present_mutex);
+        made = create_swapchain(w);
+    }
+    if (made == VK_ERROR_DEVICE_LOST) nvn::gpu_failed_at_entry(made, "nvnWindowInitialize");
+    return made == VK_SUCCESS ? 1 : 0;
 }
 void nvnWindowFinalize(void* window) { nvn::g_windows.destroy(window); }
 int nvnWindowGetPresentInterval(const void* window) {

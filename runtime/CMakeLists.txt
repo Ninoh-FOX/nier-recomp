@@ -39,6 +39,8 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/queue.cpp
   src/nnsdk/nvn/texture.cpp
   src/nnsdk/nvn/vk.cpp
+  src/nnsdk/nvn/driver.cpp
+  src/nnsdk/nvn/vk_jump.S
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
   src/nnsdk/nvn/fsr.cpp
@@ -49,8 +51,22 @@ target_include_directories(nnsdk PRIVATE src)
 # Recompilador de shaders de Eden (GPL-3): libnnsdk.so queda bajo GPL-3.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(recompiler)
+add_subdirectory(../third_party/adrenotools ${CMAKE_BINARY_DIR}/adrenotools)
 target_link_libraries(nnsdk PRIVATE eden_shader)
-target_link_libraries(nnsdk PRIVATE vulkan android mediandk aaudio)
+# libopus (BSD-3, third_party/opus con tools/setup.sh): el HardwareOpusDecoder de nn::codec (codec.cpp), con el que
+# Wwise decodifica todo el Opus NX del juego (voces, música). Estática y sin exportar (--exclude-libs,ALL).
+set(OPUS_DIR ${CMAKE_CURRENT_LIST_DIR}/../third_party/opus)
+if(NOT EXISTS ${OPUS_DIR}/CMakeLists.txt)
+  message(FATAL_ERROR "Falta third_party/opus (libopus v1.6.1): tools/setup.sh")
+endif()
+foreach(opcion OPUS_BUILD_SHARED_LIBRARY OPUS_BUILD_TESTING OPUS_BUILD_PROGRAMS OPUS_INSTALL_PKG_CONFIG_MODULE
+               OPUS_INSTALL_CMAKE_CONFIG_MODULE OPUS_CUSTOM_MODES OPUS_DRED OPUS_OSCE OPUS_DEEP_PLC)
+  set(${opcion} OFF CACHE BOOL "" FORCE)
+endforeach()
+set(OPUS_PRESUME_NEON ON CACHE BOOL "" FORCE)  # arm64: NEON siempre, sin detección en tiempo de ejecución
+add_subdirectory(${OPUS_DIR} ${CMAKE_CURRENT_BINARY_DIR}/opus EXCLUDE_FROM_ALL)
+target_link_libraries(nnsdk PRIVATE opus)
+target_link_libraries(nnsdk PRIVATE adrenotools android mediandk aaudio)
 # Su libc++ estática no se exporta: el juego debe usar una sola copia de libc++abi (la del loader).
 target_link_options(nnsdk PRIVATE -Wl,--exclude-libs,ALL)
 

@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cmath>
 #include <map>
+#include <memory>
 #include <set>
 #include <chrono>
 #include <condition_variable>
@@ -646,7 +647,8 @@ private:
     bool ensure_image(Texture& t, VkCommandBuffer cmd);
     void upload(Texture& t);
     VkImageView view(Texture& t, const TextureViewDesc& v, bool attachment);
-    VkSampler sampler(Sampler* s);
+    TextureViewDesc shader_view(const Texture& t, const TextureViewDesc& requested, uint32_t texture_type) const;
+    VkSampler sampler(Sampler* s, const Texture* t = nullptr);
     VkRenderPass render_pass(const VkFormat* colors, uint32_t count, VkFormat depth, VkSampleCountFlagBits samples,
                              const PassOps& ops = default_pass_ops());
     Layout& layout(const ProgramStage* const* stages);
@@ -759,6 +761,7 @@ private:
     };
     std::vector<Retired> retired_;
     void reap_retired();
+    void destroy_views_of(std::vector<uint64_t>& serials);
     // Caché de pipelines del driver, guardada en la SD: sin ella cada sesión recompila todos los pipelines la
     // primera vez que se ven (tirones al entrar en cada zona).
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
@@ -825,6 +828,8 @@ private:
         bool rt_igual = true;          // volver a enlazar los mismos targets no corta el pase
         bool barrera_perezosa = true;  // una barrera dentro del pase solo lo corta si hace falta
         bool store_ops = true;         // STORE_OP_NONE para lo que el pase no escribe
+        bool reload_cubes = false;
+        bool flat_af = true;           // sin anisotrópico forzado en texturas de un nivel
         bool area = true;              // renderArea = lo que dibujan los draws del pase
         bool ubwc = true;              // profundidad/stencil sin MUTABLE_FORMAT (compresión UBWC)
     };
@@ -882,7 +887,8 @@ private:
     std::unordered_map<BytesKey<ViewKeyData>, VkImageView, BytesKeyHash<ViewKeyData>> views_;
     std::unordered_map<BytesKey<LayoutKeyData>, Layout, BytesKeyHash<LayoutKeyData>> layouts_;
     std::unordered_map<uint64_t, VkPipeline> pipelines_;
-    Texture dummy_;
+    Texture dummy_, dummy_cube_;
+    Texture* reserve(const Resource& r);
     VkSampler default_sampler_ = VK_NULL_HANDLE;
     uint32_t allocations_ = 0;
     BufferCache buffer_cache_;
@@ -1078,6 +1084,13 @@ bool Executor::init() {
     dummy_.desc.target = kTarget2D;
     dummy_.layout = compute_layout(1, 1, 1, 1, 1, 4, 1, 1, true, 4, false);
     dummy_.gpu_written = true;
+    dummy_cube_.desc = dummy_.desc;
+    dummy_cube_.desc.target = kTargetCube;
+    dummy_cube_.desc.depth = 6;
+    dummy_cube_.layout = compute_layout(1, 1, 1, 6, 1, 4, 1, 1, true, 4, false);
+    dummy_cube_.gpu_written = true;
+    dummy_.serial = next_texture_serial();  // views_ va por serial: sin uno propio compartirían vista
+    dummy_cube_.serial = next_texture_serial();
     ready_ = true;
     return true;
 }
@@ -1085,7 +1098,8 @@ bool Executor::init() {
 void Executor::wait_slot(InFlight& f) {
     if (!f.pending) return;
     auto t0 = std::chrono::steady_clock::now();
-    vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX);
+    // Sin señal válida no se puede dar el envío por acabado: se reutilizaría memoria en uso.
+    if (const VkResult r = vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX); r != VK_SUCCESS) gpu_fatal(r, "fence del ejecutor");
     prof_gpu_wait_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     std::lock_guard lock(fence_mutex_);
     note_completed(f.submit);  // antes de dejar de estar en vuelo: quien no lo encuentre ya lo ve terminado
@@ -1111,7 +1125,9 @@ void Executor::begin() {
     for (int k = 1; k < kInFlight; k++) {
         InFlight& o = inflight_[(cur_ + k) % kInFlight];
         if (o.pending && !running) {
-            if (vkGetFenceStatus(vk()->device, o.fence) == VK_SUCCESS)
+            const VkResult status = vkGetFenceStatus(vk()->device, o.fence);
+            if (status != VK_SUCCESS && status != VK_NOT_READY) gpu_fatal(status, "estado de un fence");
+            if (status == VK_SUCCESS)
                 wait_slot(o);  // no bloquea: ya acabó
             else
                 running = true;  // los posteriores tampoco
@@ -1139,8 +1155,8 @@ void Executor::begin() {
     staging_ = &f.staging;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkResetCommandBuffer(cmd_, 0);
-    vkBeginCommandBuffer(cmd_, &bi);
+    if (const VkResult reset = vkResetCommandBuffer(cmd_, 0); reset != VK_SUCCESS) gpu_fatal(reset, "vkResetCommandBuffer");
+    if (const VkResult start = vkBeginCommandBuffer(cmd_, &bi); start != VK_SUCCESS) gpu_fatal(start, "vkBeginCommandBuffer");
     recording_ = true;
     f.stamps.clear();  // ya escritos (wait_slot) o de un envío que no se mandó
     if (f.queries) vkCmdResetQueryPool(cmd_, f.queries, 0, kStampsPerSlot);
@@ -1151,11 +1167,12 @@ void Executor::begin() {
     b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
     vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0,
                          nullptr, 0, nullptr);
-    if (!dummy_.image && ensure_image(dummy_, cmd_)) {
-        VkClearColorValue black{};
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        vkCmdClearColorImage(cmd_, dummy_.image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &range);
-    }
+    for (Texture* t : {&dummy_, &dummy_cube_})
+        if (!t->image && ensure_image(*t, cmd_)) {
+            VkClearColorValue black{};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, t->layers};
+            vkCmdClearColorImage(cmd_, t->image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &range);
+        }
 }
 
 void Executor::finish() { finish(false); }
@@ -1164,7 +1181,7 @@ void Executor::finish(bool wait) {
     if (!recording_) return;
     end_render_pass();
     flush_clears(nullptr);  // borrados diferidos: presentar (otro command buffer) o la CPU pueden leer la textura
-    vkEndCommandBuffer(cmd_);
+    if (const VkResult end = vkEndCommandBuffer(cmd_); end != VK_SUCCESS) gpu_fatal(end, "vkEndCommandBuffer");
     InFlight& f = inflight_[cur_];
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
@@ -1175,17 +1192,17 @@ void Executor::finish(bool wait) {
         // esperó este contexto) y no está en vuelo, así que no entra nadie nuevo y quien quede sale enseguida.
         std::unique_lock lock(fence_mutex_);
         fence_cv_.wait(lock, [&] { return f.waiters == 0; });
-        vkResetFences(c->device, 1, &f.fence);
+        if (const VkResult reset = vkResetFences(c->device, 1, &f.fence); reset != VK_SUCCESS) gpu_fatal(reset, "vkResetFences");
     }
     VkResult r;
     {
         std::lock_guard qlock(vk_queue_mutex());
+        gpu_check();
         r = vkQueueSubmit(c->queue, 1, &si, f.fence);
     }
     recording_ = false;
-    if (r != VK_SUCCESS) {
-        NVN_LOG("vkQueueSubmit: %s\n", vk_result_name(r));
-    } else {
+    if (r != VK_SUCCESS) gpu_fatal(r, "envío del ejecutor");
+    {
         {
             std::lock_guard lock(fence_mutex_);
             f.submit = submitted_.load(std::memory_order_relaxed) + 1;
@@ -1316,15 +1333,19 @@ void Executor::prof_gpu_report() {
     };
     std::map<std::string, Group> groups;
     double total = 0;
-    for (uint32_t k = 0; k + 1 < n; k++) {
+    // La última marca llega hasta el frame siguiente (incluye la espera): fuera.
+    for (uint32_t k = 0; k + 2 < n; k++) {
         const double ms = static_cast<double>((t[k + 1] - t[k]) & stamp_mask_) * vk()->props.limits.timestampPeriod / 1e6;
         Group& g = groups[prof_marks_[k].label];
         g.ms += ms, g.draws += prof_marks_[k].draws, g.count++;
+        if (ms >= 0.5)
+            NVN_LOG("perfil GPU marca %u: %.2f ms, %llu draws, %s\n", k, ms, static_cast<unsigned long long>(prof_marks_[k].draws),
+                    prof_marks_[k].label.c_str());
         total += ms;
     }
     std::vector<std::pair<std::string, Group>> sorted(groups.begin(), groups.end());
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
-    NVN_LOG("perfil GPU del frame %llu: %.2f ms en %u marcas\n", static_cast<unsigned long long>(frame_), total, n);
+    NVN_LOG("perfil GPU (parcial, sin la última marca), informe en el frame %llu: %.2f ms en %u marcas\n", static_cast<unsigned long long>(frame_), total, n);
     for (size_t k = 0; k < sorted.size() && k < 24; k++)
         NVN_LOG("perfil GPU:  %6.2f ms  %4llu x  %5llu draws  %s\n", sorted[k].second.ms,
                 static_cast<unsigned long long>(sorted[k].second.count), static_cast<unsigned long long>(sorted[k].second.draws),
@@ -1413,6 +1434,7 @@ void Executor::reap_retired() {
     if (retired_.empty()) return;
     VkContext* c = vk();
     std::vector<uint64_t> serials;
+    std::vector<Retired> done;
     size_t keep = 0;
     const uint64_t completed = completed_.load(std::memory_order_acquire);
     for (const Retired& r : retired_) {
@@ -1420,6 +1442,14 @@ void Executor::reap_retired() {
             retired_[keep++] = r;
             continue;
         }
+        done.push_back(r);
+        if (r.sampler) vkDestroySampler(c->device, r.sampler, nullptr);
+        if (r.serial) serials.push_back(r.serial);
+    }
+    retired_.resize(keep);
+    // Framebuffers, vistas, imagen y memoria, en ese orden.
+    destroy_views_of(serials);
+    for (const Retired& r : done) {
         if (r.image) vkDestroyImage(c->device, r.image, nullptr);
         if (r.memory.memory) {
             GpuAllocation memory = r.memory;
@@ -1427,11 +1457,12 @@ void Executor::reap_retired() {
             g_texture_gpu_bytes -= r.bytes;
             g_texture_gpu_images--;
         }
-        if (r.sampler) vkDestroySampler(c->device, r.sampler, nullptr);
-        if (r.serial) serials.push_back(r.serial);
     }
-    retired_.resize(keep);
+}
+
+void Executor::destroy_views_of(std::vector<uint64_t>& serials) {
     if (serials.empty()) return;
+    VkContext* c = vk();
     std::sort(serials.begin(), serials.end());
     std::unordered_set<VkImageView> dead;
     for (auto it = views_.begin(); it != views_.end();) {
@@ -1440,7 +1471,6 @@ void Executor::reap_retired() {
             continue;
         }
         dead.insert(it->second);
-        vkDestroyImageView(c->device, it->second, nullptr);
         it = views_.erase(it);
     }
     if (dead.empty()) return;
@@ -1460,6 +1490,7 @@ void Executor::reap_retired() {
         vkDestroyFramebuffer(c->device, it->second, nullptr);
         it = framebuffers_.erase(it);
     }
+    for (VkImageView v : dead) vkDestroyImageView(c->device, v, nullptr);
 }
 
 // Sin g_mutex: con él, un hilo del juego que esperaba la GPU (aunque fuera un envío viejo) se quedaba detrás de la
@@ -1479,7 +1510,9 @@ bool Executor::wait_submit(uint64_t submit, uint64_t timeout_ns) {
                 for (InFlight& f : inflight_)
                     if (f.pending && f.submit == submit) slot = &f;
                 if (!slot) return true;  // ya no está en vuelo: terminó
-                if (vkGetFenceStatus(vk()->device, slot->fence) == VK_SUCCESS) {
+                const VkResult status = vkGetFenceStatus(vk()->device, slot->fence);
+                if (status != VK_SUCCESS && status != VK_NOT_READY) gpu_fatal(status, "estado de un fence");
+                if (status == VK_SUCCESS) {
                     note_completed(submit);
                     return true;
                 }
@@ -1507,11 +1540,13 @@ bool Executor::wait_submit(uint64_t submit, uint64_t timeout_ns) {
         if (r == VK_SUCCESS) note_completed(submit);
         if (--slot->waiters == 0) fence_cv_.notify_all();
     }
+    if (r != VK_SUCCESS && r != VK_TIMEOUT && r != VK_NOT_READY) gpu_fatal(r, "fence del juego");
     return r == VK_SUCCESS;
 }
 
 void Executor::run(const std::vector<const CommandList*>& lists) {
     std::lock_guard lock(g_mutex);
+    gpu_check();
     if (!ready_ && !init()) return;
     auto t0 = std::chrono::steady_clock::now();
     submit_index_++;
@@ -1550,6 +1585,8 @@ void Executor::read_flags() {
     opt_.barrera_perezosa = !NVN_FLAG("sin_barrera_perezosa");
     opt_.store_ops = !NVN_FLAG("sin_store_ops");
     opt_.area = !NVN_FLAG("sin_area");
+    opt_.flat_af = !NVN_FLAG("af_un_nivel");
+    opt_.reload_cubes = NVN_FLAG("diag_recargar_cubos");
     opt_.ubwc = !NVN_FLAG("sin_ubwc");  // solo para las imágenes que se creen a partir de ahora
 }
 
@@ -1880,6 +1917,9 @@ void Executor::upload(Texture& t) {
             regions.emplace_back(a.buffer, r);
         }
     }
+    // Lo anterior que muestree la imagen (este envío u otro en vuelo) acaba antes de la copia. Siempre: `uploaded` a false
+    // no quiere decir que no se haya usado (CopyBufferToTexture solo invalida el contenido).
+    if (!regions.empty()) full_barrier();
     for (size_t k = 0; k < regions.size();) {
         size_t end = k;
         std::vector<VkBufferImageCopy> batch;
@@ -1888,6 +1928,26 @@ void Executor::upload(Texture& t) {
                                static_cast<uint32_t>(batch.size()), batch.data());
         k = end;
     }
+}
+
+// Lo que se enlaza si falta la textura: del tipo que declara el shader (una vista 2D en un samplerCube no es válida).
+// nullptr si no se pudo crear.
+Texture* Executor::reserve(const Resource& r) {
+    constexpr uint32_t kColorCube = 5, kColorArrayCube = 6;  // Shader::TextureType
+    const bool cube = r.kind == Resource::Texture && (r.texture_type == kColorCube || (r.texture_type == kColorArrayCube && vk()->image_cube_array));
+    Texture& t = cube ? dummy_cube_ : dummy_;
+    return t.image ? &t : nullptr;
+}
+
+// Un shader que declara un array de cubos necesita una vista CUBE_ARRAY. Solo el caso comprobado: un cubo entero (base 0, seis
+// capas), visto como array de uno.
+TextureViewDesc Executor::shader_view(const Texture& t, const TextureViewDesc& requested, uint32_t texture_type) const {
+    constexpr uint32_t kColorArrayCube = 6;  // Shader::TextureType::ColorArrayCube
+    TextureViewDesc v = requested;
+    const bool whole = t.layers == 6 && (!(v.flags & kViewLayers) || (v.base_layer == 0 && (v.layers <= 0 || v.layers == 6)));
+    const bool cube = t.desc.target == kTargetCube && (!(v.flags & kViewTarget) || v.target == kTargetCube);
+    if (texture_type == kColorArrayCube && vk()->image_cube_array && cube && whole) v.flags |= kViewTarget, v.target = kTargetCubeArray;
+    return v;
 }
 
 VkImageView Executor::view(Texture& t, const TextureViewDesc& v, bool attachment) {
@@ -1965,9 +2025,14 @@ VkImageView Executor::view(Texture& t, const TextureViewDesc& v, bool attachment
 // NEAREST_MIPMAP_LINEAR 4, LINEAR_MIPMAP_LINEAR 5; mag NEAREST 0, LINEAR 1. Wrap: CLAMP 0, REPEAT 1,
 // MIRROR_CLAMP 2, MIRROR_CLAMP_TO_EDGE 3, MIRROR_CLAMP_TO_BORDER 4, CLAMP_TO_BORDER 5, MIRRORED_REPEAT 6,
 // CLAMP_TO_EDGE 7.
-VkSampler Executor::sampler(Sampler* s) {
+VkSampler Executor::sampler(Sampler* s, const Texture* t) {
     if (!s) return default_sampler_;
-    if (s->vk) return s->vk;
+    // El mínimo de 4x es para texturas con mipmaps. El sampler se comparte, y en una LUT de color (256x16, un nivel, con
+    // saltos de corte en X) el anisotrópico promediaba cortes vecinos: fuego verde y cian. Lemon tampoco lo añade ahí.
+    // <datos>/af_un_nivel (en vivo): como antes.
+    const bool flat = t && t->desc.levels <= 1 && opt_.flat_af;
+    VkSampler& cached = flat ? s->vk_flat : s->vk;
+    if (cached) return cached;
     const SamplerDesc& d = s->desc;
     auto wrap = [](int w) {
         switch (w) {
@@ -1992,7 +2057,7 @@ VkSampler Executor::sampler(Sampler* s) {
     {
         const bool mip_linear = si.minFilter == VK_FILTER_LINEAR && d.min_filter >= 2;
         float af = d.max_anisotropy;
-        if (mip_linear) af = std::max(af, 4.0f);
+        if (mip_linear && !flat) af = std::max(af, 4.0f);
         af = std::min(af, vk()->props.limits.maxSamplerAnisotropy);
         si.anisotropyEnable = af > 1.0f && !NVN_FLAG("sin_af") ? VK_TRUE : VK_FALSE;
         si.maxAnisotropy = si.anisotropyEnable ? af : 1.0f;
@@ -2004,8 +2069,8 @@ VkSampler Executor::sampler(Sampler* s) {
     si.borderColor = d.border[3] > 0.5f ? (d.border[0] > 0.5f ? VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE
                                                                 : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK)
                                         : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-    if (vkCreateSampler(vk()->device, &si, nullptr, &s->vk) != VK_SUCCESS) return default_sampler_;
-    return s->vk;
+    if (vkCreateSampler(vk()->device, &si, nullptr, &cached) != VK_SUCCESS) return default_sampler_;
+    return cached;
 }
 
 // --- Render passes ---
@@ -2553,6 +2618,7 @@ void Executor::copy_texture(const cmd::CopyTexture& c) {
     flush_clears(c.src);
     flush_clears(c.dst);
     upload(*c.src);
+    full_barrier();  // la subida, visible para la copia; y lo que usaba el destino, terminado
     c.dst->gpu_written = true;
     auto level = [](const TextureViewDesc& v) { return (v.flags & kViewLevels) ? static_cast<uint32_t>(v.base_level) : 0u; };
     auto layer = [](const TextureViewDesc& v) { return (v.flags & kViewLayers) ? static_cast<uint32_t>(v.base_layer) : 0u; };
@@ -3116,12 +3182,13 @@ void Executor::draw(const cmd::Draw& in) {
         log_draw(d);
         const bool half_res = st_.rt.count > 0 && st_.rt.colors[0] && st_.rt.colors[0]->desc.width == 640;
         const char* from = debug_var("NIER_TRAZA_DESDE", trace_frame_);
-        const bool dump_code = gpu_counted || traced_draws_ <= 40 || half_res ||
+        const bool sphere = d.count == 3456;  // balas enemigas
+        const bool dump_code = gpu_counted || sphere || traced_draws_ <= 40 || half_res ||
                                (from && *from && traced_draws_ >= atoi(from) && traced_draws_ < atoi(from) + 40) ||
                                traced_in_list("NIER_TRAZA_SHADERS");  // DEPURACIÓN: "a,b,c": los shaders de esos draws
         // <datos>/traza_completa: esta vez con shaders y render targets aunque NIER_TRAZA_LIGERA esté puesta.
         const char* light = NVN_FLAG("traza_completa") ? nullptr : getenv("NIER_TRAZA_LIGERA");
-        for (int st = 0; st < kStages && dump_code && (gpu_counted || !(light && *light)); st++)  // escribir en la SD es lento: solo unos pocos
+        for (int st = 0; st < kStages && dump_code && (gpu_counted || sphere || !(light && *light)); st++)  // escribir en la SD es lento: solo unos pocos
             if (st_.stages[st])
                 dump_stage_code(*st_.stages[st], "traza" + std::to_string(traced_draws_) + "_" +
                                                      nvnshader::stage_name(static_cast<Stage>(st)));
@@ -3172,6 +3239,7 @@ void Executor::draw(const cmd::Draw& in) {
         Texture* tex;
         TextureViewDesc view;
         Sampler* smp;
+        VkImageView iv = VK_NULL_HANDLE;  // la suya o la de la reserva
     };
     static std::vector<Bound> textures;  // se reutiliza entre draws (draw() no se anida): sin reservas por draw
     textures.clear();
@@ -3194,7 +3262,8 @@ void Executor::draw(const cmd::Draw& in) {
                 bool dirty = !b.tex->uploaded;
                 if (!dirty && b.tex->checked_frame != frame_) {
                     b.tex->checked_frame = frame_;
-                    dirty = content_hash(*b.tex) != b.tex->content_hash;
+                    dirty = (opt_.reload_cubes && b.tex->desc.target == kTargetCube) ||  // DEPURACIÓN: diag_recargar_cubos
+                            content_hash(*b.tex) != b.tex->content_hash;
                 }
                 if (dirty) {
                     end_render_pass();
@@ -3204,6 +3273,23 @@ void Executor::draw(const cmd::Draw& in) {
             }
             textures.push_back(b);
         }
+    }
+    // DEPURACIÓN: los shaders que muestrean una LUT de color (256x16), una vez cada uno, con sus samplers.
+    if (frame_ == trace_frame_)
+    for (const Bound& b : textures) {
+        static std::vector<const ProgramStage*> lut_seen;
+        const ProgramStage* ps = st_.stages[static_cast<int>(b.s)];
+        if (!b.tex || b.tex->desc.width != 256 || b.tex->desc.height != 16 || lut_seen.size() >= 12 ||
+            std::find(lut_seen.begin(), lut_seen.end(), ps) != lut_seen.end())
+            continue;
+        lut_seen.push_back(ps);
+        const std::string name = "lut" + std::to_string(lut_seen.size());
+        dump_stage_code(*ps, name);
+        for (const Bound& o : textures)
+            if (o.s == b.s && o.tex && o.smp)
+                NVN_LOG("%s: tex@%u %dx%d formato 0x%x min %d mag %d wrap %d/%d/%d lod %g..%g\n", name.c_str(), o.r->cbuf_offset,
+                        o.tex->desc.width, o.tex->desc.height, o.tex->desc.format, o.smp->desc.min_filter, o.smp->desc.mag_filter,
+                        o.smp->desc.wrap[0], o.smp->desc.wrap[1], o.smp->desc.wrap[2], o.smp->desc.lod_min, o.smp->desc.lod_max);
     }
     prof_mark(0, prof_t);
     for (auto& [tex, id] : tex_dumps_)  // DEPURACIÓN (NIER_VOLCAR_TEX), ya subidas
@@ -3222,6 +3308,18 @@ void Executor::draw(const cmd::Draw& in) {
             begin();
             tex = nullptr;
         }
+    // Las vistas, antes de que el draw deje rastro (barreras, overlays de salida): si falta una, se omite entero.
+    for (Bound& b : textures) {
+        Texture* t = b.tex && b.tex->image ? b.tex : reserve(*b.r);
+        if (t) b.iv = view(*t, shader_view(*t, t == b.tex ? b.view : TextureViewDesc{}, b.r->texture_type), false);
+        if (t && t != b.tex && frame_ == trace_frame_)  // DEPURACIÓN
+            NVN_LOG("F textura sin resolver: c%u[0x%x] (%s)\n", b.r->cbuf_index, b.r->cbuf_offset,
+                    b.tex ? "sin imagen" : "no está en el pool");
+        if (!b.iv) {
+            skipped_draws_++;
+            return;
+        }
+    }
     // 2. Render pass, pipeline. Con una barrera aplazada, el pase se corta aquí si este draw la necesita.
     if (in_render_pass_ && ((pending_barrier_ && writes_storage) || samples_target)) {
         end_render_pass();
@@ -3412,14 +3510,9 @@ void Executor::draw(const cmd::Draw& in) {
     }
     prof_mark_sub(0, prof_sub);
     for (const Bound& b : textures) {
-        Texture* t = b.tex && b.tex->image ? b.tex : &dummy_;
-        if (t == &dummy_ && frame_ == trace_frame_)  // DEPURACIÓN
-            NVN_LOG("F textura sin resolver: c%u[0x%x] (%s)\n", b.r->cbuf_index, b.r->cbuf_offset,
-                    b.tex ? "sin imagen" : "no está en el pool");
-        VkImageView iv = view(*t, t == b.tex ? b.view : TextureViewDesc{}, false);
-        images.push_back({sampler(b.smp), iv, VK_IMAGE_LAYOUT_GENERAL});
+        images.push_back({sampler(b.smp, b.tex), b.iv, VK_IMAGE_LAYOUT_GENERAL});
         if (dynamic) {
-            contents.push_back(reinterpret_cast<uint64_t>(iv));
+            contents.push_back(reinterpret_cast<uint64_t>(b.iv));
             contents.push_back(reinterpret_cast<uint64_t>(images.back().sampler));
         }
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -3875,6 +3968,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         Texture* tex;
         TextureViewDesc view;
         Sampler* smp;
+        Texture* used = nullptr;  // la suya o la reserva
+        VkImageView iv = VK_NULL_HANDLE;
     };
     std::vector<Bound> textures;
     for (const Resource& r : cs->shader.resources) {
@@ -3890,7 +3985,6 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             }
             if (dirty) upload(*b.tex);
         }
-        if (b.tex && r.kind == Resource::Image) b.tex->gpu_written = true;
         textures.push_back(b);
     }
 
@@ -3899,6 +3993,15 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     Layout& l = layout(stages);
     VkPipeline p = compute_pipeline(*cs, l);
     if (!p) return;
+    // Antes de preparar los SSBO y de dar por escritas las imágenes: si falta una vista, el dispatch se omite sin rastro.
+    for (Bound& b : textures) {
+        b.used = b.tex && b.tex->image ? b.tex : reserve(*b.r);
+        if (b.used) b.iv = view(*b.used, shader_view(*b.used, b.used == b.tex ? b.view : TextureViewDesc{}, b.r->texture_type), false);
+        if (!b.iv) {
+            skipped_draws_++;
+            return;
+        }
+    }
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
 
     // c0 del driver: handles de textura y tabla de storage buffers (dirección real y tamaño; el shader
@@ -3990,10 +4093,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         writes.push_back(w);
     }
     for (const Bound& b : textures) {
-        Texture* t = b.tex && b.tex->image ? b.tex : &dummy_;
-        VkImageView iv = view(*t, t == b.tex ? b.view : TextureViewDesc{}, false);
         const bool image = b.r->kind == Resource::Image;
-        images.push_back({image ? VK_NULL_HANDLE : sampler(b.smp), iv, VK_IMAGE_LAYOUT_GENERAL});
+        images.push_back({image ? VK_NULL_HANDLE : sampler(b.smp, b.tex), b.iv, VK_IMAGE_LAYOUT_GENERAL});
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = b.r->binding;
@@ -4002,6 +4103,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         w.pImageInfo = &images.back();
         writes.push_back(w);
     }
+    for (const Bound& b : textures)
+        if (b.used == b.tex && b.r->kind == Resource::Image) b.tex->gpu_written = true;
     vkUpdateDescriptorSets(vk()->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
     barrier();  // lo que leyeron draws anteriores de un overlay que este compute va a pisar
@@ -4017,7 +4120,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hb, 0,
                              nullptr, 0, nullptr);
         prof_writebacks_++;
-        finish(true);  // espera a la GPU; los datos siguen en el staging hasta que se reutilice el contexto
+        finish(true);  // envío y espera (si fallan, no vuelve: gpu_fatal); los datos siguen en el staging
         for (const Writeback& w : writebacks) memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
         begin();
     }
@@ -4243,7 +4346,16 @@ void Executor::watch_kgsl() {
 namespace {
 std::string pipeline_cache_path() {
     const char* data = getenv("NIER_DATA");
-    return std::string(data ? data : "/sdcard/NieR") + "/pipelines.bin";
+    std::string path = std::string(data ? data : "/sdcard/NieR") + "/pipelines";
+    if (using_turnip()) {  // una por versión del driver: con otra, la cabecera no valdría y se pisarían
+        path += "_turnip_";
+        for (const uint8_t b : vk()->props.pipelineCacheUUID) {
+            char hex[3];
+            snprintf(hex, sizeof hex, "%02x", b);
+            path += hex;
+        }
+    }
+    return path + ".bin";
 }
 }  // namespace
 
@@ -4483,13 +4595,17 @@ public:
     uint64_t submit(const std::vector<const CommandList*>& lists) {
         std::unique_lock lock(m_);
         const uint64_t ticket = ++queued_;
+        if (gpu_failed()) return ticket;  // no se reproducirá
         for (const CommandList* list : lists)  // los NVNsync de dentro de las listas: este envío
             for (const Command& c : list->commands)
                 if (const auto* f = std::get_if<cmd::FenceSync>(&c)) sync_signal_at(f->sync, ticket);
         if (!async()) {
             drain_locked(lock);
+            if (gpu_failed()) return ticket;  // el drenaje también despierta con el fallo
+            sync_active_++;
             lock.unlock();
-            run(lists, ticket);
+            const bool ok = guarded([&] { run(lists, ticket); });
+            sync_done(ok);
             return ticket;
         }
         start_locked();
@@ -4498,18 +4614,31 @@ public:
         return ticket;
     }
     void present(Window& w, int index) {
+        if (gpu_failed()) {  // nada que presentar: a su ritmo, hasta que se cierre
+            usleep(16'000);
+            return;
+        }
         std::unique_lock lock(m_);
         if (!async()) {
             drain_locked(lock);
+            if (gpu_failed()) return;
+            sync_active_++;
             lock.unlock();
-            nvn::present(w, index);
+            const bool ok = guarded([&] { nvn::present(w, index); });
+            sync_done(ok);
             return;
         }
         start_locked();
-        done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+        done_cv_.wait(lock, [&] { return presents_pending_ < 2 || gpu_failed(); });  // dos frames por delante como mucho
+        if (gpu_failed()) return;
         presents_pending_++;
         jobs_.push_back({{}, &w, index, 0});
         work_cv_.notify_one();
+    }
+    // Despierta a todo el que espere: sus condiciones miran gpu_failed().
+    void fail() {
+        std::lock_guard lock(m_);
+        wake_locked();
     }
     uint64_t last_ticket() {
         std::lock_guard lock(m_);
@@ -4521,14 +4650,16 @@ public:
         uint64_t gpu = 0;
         {
             std::unique_lock lock(m_);
-            if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; })) return false;
+            if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket || gpu_failed(); }) || done_ < ticket) return false;
             auto it = gpu_submit_.lower_bound(ticket);  // los viejos se olvidan: uno posterior también vale
             gpu = it != gpu_submit_.end() ? it->second : gpu_submit_.empty() ? 0 : gpu_submit_.rbegin()->second;
         }
         if (!gpu) return true;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        return g_executor.wait_submit(gpu, left);
+        bool ok = false;
+        if (!guarded([&] { ok = g_executor.wait_submit(gpu, left); })) fail();
+        return ok;
     }
     void drain() {
         std::unique_lock lock(m_);
@@ -4545,6 +4676,27 @@ public:
     }
 
 private:
+    template <typename Fn>
+    static bool guarded(Fn fn) {
+        try {
+            fn();
+            return true;
+        } catch (const GpuFailed&) {
+            return false;
+        }
+    }
+    // La ventana ya no la usa nadie: ni el hilo de la cola (nunca arrancó o ya ha salido) ni un envío o presentación síncronos.
+    void wake_locked() {
+        work_cv_.notify_all();
+        done_cv_.notify_all();
+        if (gpu_failed() && !sync_active_ && (!started_ || loop_ended_))
+            if (NnsdkWindow* w = nnsdk::host().window_state) w->gpu_stopped = true;
+    }
+    void sync_done(bool ok) {
+        std::lock_guard lock(m_);
+        sync_active_--;
+        if (!ok || gpu_failed()) wake_locked();
+    }
     struct Job {
         std::vector<const CommandList*> lists;
         Window* window;
@@ -4564,7 +4716,7 @@ private:
         std::thread([this] { loop(); }).detach();  // vive lo que el proceso: sin join (al salir no hay terminate)
     }
     void drain_locked(std::unique_lock<std::mutex>& lock) {
-        done_cv_.wait(lock, [&] { return jobs_.empty() && !busy_; });
+        done_cv_.wait(lock, [&] { return (jobs_.empty() && !busy_) || (gpu_failed() && !busy_); });
     }
     void run(const std::vector<const CommandList*>& lists, uint64_t ticket) {
         g_executor.run(lists);
@@ -4587,19 +4739,30 @@ private:
         pin_critical_thread();  // núcleos grandes (os.cpp)
         std::unique_lock lock(m_);
         for (;;) {
-            work_cv_.wait(lock, [&] { return !jobs_.empty(); });
+            work_cv_.wait(lock, [&] { return !jobs_.empty() || gpu_failed(); });
+            if (gpu_failed()) {
+                loop_ended_ = true;
+                wake_locked();
+                return;
+            }
             Job job = std::move(jobs_.front());
             jobs_.pop_front();
             busy_ = true;
             lock.unlock();
-            if (job.window) {
-                nvn::present(*job.window, job.index);
-                lock.lock();
-                presents_pending_--;
-            } else {
-                run(job.lists, job.ticket);
-                lock.lock();
+            const bool ok = !gpu_failed() && guarded([&] {
+                if (job.window)
+                    nvn::present(*job.window, job.index);
+                else
+                    run(job.lists, job.ticket);
+            });
+            lock.lock();
+            if (!ok) {  // este hilo no vuelve a tocar la GPU ni la ventana; ni el ticket ni su memoria se dan por acabados
+                busy_ = false;
+                loop_ended_ = true;
+                wake_locked();
+                return;
             }
+            if (job.window) presents_pending_--;
             busy_ = false;
             collect_garbage_locked();
             done_cv_.notify_all();
@@ -4612,6 +4775,8 @@ private:
     std::map<uint64_t, uint64_t> gpu_submit_;                 // ticket -> envío de Vulkan
     uint64_t queued_ = 0, done_ = 0, checks_ = 0;
     int presents_pending_ = 0;
+    int sync_active_ = 0;      // envíos y presentaciones síncronos dentro del ejecutor o del presentador
+    bool loop_ended_ = false;  // el hilo de la cola ha salido (fallo de la GPU)
     bool busy_ = false, sync_mode_ = false, started_ = false;
 };
 SubmitQueue g_submit_queue;
@@ -4621,6 +4786,14 @@ SubmitQueue g_submit_queue;
 void execute(const std::vector<const CommandList*>& lists) { g_submit_queue.submit(lists); }
 void queue_present(Window& w, int index) { g_submit_queue.present(w, index); }
 void release_command_list(CommandList* list) { g_submit_queue.release(list); }
+
+void gpu_failed_at_entry(VkResult r, const char* where) {
+    try {
+        gpu_fatal(r, where);
+    } catch (const GpuFailed&) {
+        g_submit_queue.fail();
+    }
+}
 
 void next_frame() {
     g_executor.frame_++;
@@ -4636,7 +4809,12 @@ void retire_sampler(VkSampler sampler) { g_executor.retire_sampler(sampler); }
 bool wait_submit(uint64_t submit, uint64_t timeout_ns) { return g_submit_queue.wait(submit, timeout_ns); }
 void wait_idle() {
     g_submit_queue.drain();
-    g_executor.wait_idle();
+    if (gpu_failed()) return;
+    try {
+        g_executor.wait_idle();
+    } catch (const GpuFailed&) {
+        g_submit_queue.fail();
+    }
 }
 
 bool blit_to_swapchain(Texture& texture, VkImage image, VkFormat format, VkExtent2D extent, VkCommandBuffer cmd) {

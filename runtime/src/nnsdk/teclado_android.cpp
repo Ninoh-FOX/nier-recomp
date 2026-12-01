@@ -9,6 +9,8 @@
 // ya es una referencia global que vive lo que la actividad).
 
 #include "nnsdk/teclado_android.h"
+#include "nnsdk/host.h"
+#include "nnsdk/runtime.h"
 
 #include <unistd.h>
 
@@ -144,6 +146,7 @@ jclass clase_teclado(HiloJava& h) {
 }  // namespace
 
 bool disponible() {
+    if (const NnsdkWindow* w = nnsdk::host().window_state; w && w->closing) return false;  // la app se cierra
 #ifdef __ANDROID__
     return vm() && actividad() && !existe("nombre.txt") && !existe("sin_teclado");
 #else
@@ -152,6 +155,7 @@ bool disponible() {
 }
 
 bool abrir(const Pedido& p) {
+    if (const NnsdkWindow* w = nnsdk::host().window_state; w && w->closing) return false;  // la app se cierra
 #ifdef __ANDROID__
     if (!disponible()) return false;
     int actual = g_estado.load();

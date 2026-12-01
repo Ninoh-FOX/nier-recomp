@@ -10,4 +10,5 @@ const NnsdkHost& host();
 // Cada hilo nuevo del juego avisa al loader (pila alternativa para el crash handler).
 void on_thread_start();
 
+void publish_save_gate();  // fs.cpp: antes de arrancar el juego
 }  // namespace nnsdk

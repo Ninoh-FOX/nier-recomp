@@ -1,3 +1,5 @@
+#include <condition_variable>
+#include <string>
 // nn::os (y su API en C, nnos*) sobre pthreads. Cada objeto del juego se asocia por su
 // dirección a un objeto nuestro; si el juego usa uno sin inicializarlo (inicializador
 // estático), se crea al vuelo con valores seguros (mutex recursivo, evento manual).
@@ -64,6 +66,14 @@ public:
         Shard& s = shard(key);
         std::lock_guard lock(s.m);
         s.map.erase(key);
+    }
+    // fn(objeto) con el trozo bloqueado, si existe. Si devuelve true, se borra.
+    template <typename Fn>
+    void with(const void* key, Fn fn) {
+        Shard& s = shard(key);
+        std::lock_guard lock(s.m);
+        auto it = s.map.find(key);
+        if (it != s.map.end() && fn(*it->second)) s.map.erase(it);
     }
     template <typename Fn>
     void for_each(Fn fn) {
@@ -166,7 +176,25 @@ struct HostSemaphore {
     int count = 0, max = 1;
 };
 
+// Vida de un HostThread, compartida con su hilo: el juego puede destruir o recrear el ThreadType (incluso desde el
+// propio hilo) antes de que el hilo termine, y entonces ya no se puede tocar ni el HostThread ni el ThreadType.
+// Orden de candados: trozo del registro y después m. Una por arranque: quien espera guarda su shared_ptr.
+struct ThreadLife {
+    std::mutex m;
+    std::condition_variable cv;
+    bool alive = true;      // el HostThread y el ThreadType siguen siendo de este hilo
+    bool started = false;
+    bool finished = false;  // fn volvió y ya no se toca nada del juego
+    bool claimed = false;   // alguien se encarga (o se encargó) del join o del detach
+    pthread_t pthread{};
+};
+
 struct HostThread {
+    std::shared_ptr<ThreadLife> life = std::make_shared<ThreadLife>();
+    ~HostThread() {
+        std::lock_guard lock(life->m);
+        life->alive = false;
+    }
     ThreadType* type = nullptr;
     ThreadFunction fn = nullptr;
     void* arg = nullptr;
@@ -174,9 +202,7 @@ struct HostThread {
     int priority = 16, ideal_core = 0;
     uint64_t core_mask = 0;
     const char* name = "";
-    pthread_t pthread{};
     pid_t tid = 0;
-    bool started = false, joined = false;
 };
 
 struct HostMultiWait {
@@ -344,21 +370,36 @@ void release_inherited_masks(const CpuMasks& m) {
 
 bool critical_name(const char* name) { return strcmp(name, "MainDraw") == 0; }
 
+struct ThreadStart {
+    HostThread* host;
+    std::shared_ptr<ThreadLife> life;
+    ThreadType* type;
+    ThreadFunction fn;
+    void* arg;
+    std::string name;
+};
+
 void* thread_entry(void* p) {
-    auto* t = static_cast<HostThread*>(p);
+    std::unique_ptr<ThreadStart> t(static_cast<ThreadStart*>(p));
     t_current = t->type;
-    t->tid = gettid();
+    {
+        std::lock_guard lock(t->life->m);
+        if (t->life->alive) t->host->tid = gettid();
+    }
     char name[16];  // Linux admite 15 caracteres: con más, el nombre no se pone (ManaSwitchDecoderWatchThread)
-    snprintf(name, sizeof name, "%s", t->name[0] ? t->name : "nn::os");
+    snprintf(name, sizeof name, "%s", t->name.empty() ? "nn::os" : t->name.c_str());
     pthread_setname_np(pthread_self(), name);
-    if (critical_name(t->name))
+    if (critical_name(t->name.c_str()))
         pin_current_thread();
     else
         release_inherited_affinity();
     nnsdk::on_thread_start();
     t->fn(t->arg);
     unpin_current_thread();
-    set_state(t->type, Terminated);
+    std::lock_guard lock(t->life->m);
+    if (t->life->alive) set_state(t->type, Terminated);
+    t->life->finished = true;
+    t->life->cv.notify_all();
     return nullptr;
 }
 
@@ -368,9 +409,9 @@ ThreadType* current_thread() {
         auto* fake = static_cast<ThreadType*>(calloc(1, 0x400));
         HostThread& t = g_threads.reset(fake);
         t.type = fake;
-        t.pthread = pthread_self();
+        t.life->pthread = pthread_self();
         t.tid = gettid();
-        t.started = true;
+        t.life->started = t.life->claimed = true;  // no es nuestro: ni join ni detach
         t.name = "MainThread";
         set_state(fake, Started);
         t_current = fake;
@@ -505,32 +546,78 @@ Result CreateThread(ThreadType* t, ThreadFunction fn, void* arg, void*, size_t s
 
 // La pila que da el juego no se usa: bionic reserva la suya del mismo tamaño.
 void StartThread(ThreadType* type) {
-    HostThread& t = g_threads.get(type);
-    // Ya corre: el vídeo reintenta Configure + StartThread si su Start falla, y un segundo pthread_create
-    // sobre el mismo HostThread dejaba el primero sin join (su pila perdida) y dos bucles en un decoder.
-    if (t.started && !t.joined) return;
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, t.stack_size < 256 * 1024 ? 256 * 1024 : t.stack_size);
-    set_state(type, Started);
-    t.started = pthread_create(&t.pthread, &attr, thread_entry, &t) == 0;
-    pthread_attr_destroy(&attr);
-    printf("[nnsdk] hilo '%s' fn=%p arg=%p pila=%zu KB%s\n", t.name, reinterpret_cast<void*>(t.fn), t.arg,
-           t.stack_size / 1024, t.started ? "" : " NO SE PUDO CREAR");
+    std::shared_ptr<ThreadLife> life;
+    std::unique_ptr<ThreadStart> start;
+    size_t stack = 0;
+    bool ok = false;
+    g_threads.with(type, [&](HostThread& t) {
+        {
+            // Ya corre: el vídeo reintenta Configure + StartThread si su Start falla, y un segundo pthread_create
+            // sobre el mismo HostThread dejaba el primero sin join (su pila perdida) y dos bucles en un decoder.
+            std::lock_guard lock(t.life->m);
+            if (t.life->started && !(t.life->finished && t.life->claimed)) return false;
+        }
+        if (t.life->started) t.life = std::make_shared<ThreadLife>();
+        life = t.life;
+        stack = t.stack_size;
+        start.reset(new ThreadStart{&t, life, t.type, t.fn, t.arg, t.name ? t.name : ""});
+        const std::string name = start->name;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, stack < 256 * 1024 ? 256 * 1024 : stack);
+        // El hilo espera a este candado para apuntar su tid: lo de life queda puesto antes.
+        std::lock_guard lock(life->m);
+        set_state(type, Started);
+        ok = pthread_create(&life->pthread, &attr, thread_entry, start.get()) == 0;
+        pthread_attr_destroy(&attr);
+        life->started = ok;
+        if (ok)
+            start.release();
+        else
+            set_state(type, Initialized);
+        printf("[nnsdk] hilo '%s' fn=%p arg=%p pila=%zu KB%s\n", name.c_str(), reinterpret_cast<void*>(t.fn), t.arg,
+               stack / 1024, ok ? "" : " NO SE PUDO CREAR");
+        return false;
+    });
 }
 
-void WaitThread(ThreadType* type) {
-    HostThread& t = g_threads.get(type);
-    if (t.started && !t.joined) {
-        pthread_join(t.pthread, nullptr);
-        t.joined = true;
+namespace {
+// Espera a que acabe y devuelve qué arranque se esperó (nullptr si no existe). Todos los que esperan vuelven solo
+// cuando fn ha acabado; el primero hace el join, que ya es corto. El propio hilo no puede esperarse: se desengancha.
+std::shared_ptr<ThreadLife> wait_thread(ThreadType* type) {
+    std::shared_ptr<ThreadLife> life;
+    g_threads.with(type, [&](HostThread& t) {
+        life = t.life;
+        return false;
+    });
+    if (!life) return life;
+    std::unique_lock lock(life->m);
+    if (!life->started) return life;
+    if (pthread_equal(life->pthread, pthread_self())) {
+        if (!life->claimed) pthread_detach(life->pthread);
+        life->claimed = true;
+        return life;
     }
+    life->cv.wait(lock, [&] { return life->finished; });
+    if (!life->claimed) {
+        life->claimed = true;
+        lock.unlock();
+        pthread_join(life->pthread, nullptr);
+    }
+    return life;
 }
+}  // namespace
+
+void WaitThread(ThreadType* type) { wait_thread(type); }
 
 void DestroyThread(ThreadType* type) {
-    WaitThread(type);
-    g_threads.erase(type);
-    set_state(type, NotInitialized);
+    const auto life = wait_thread(type);
+    // Solo el que se esperó: la dirección puede ser ya de otro hilo.
+    g_threads.with(type, [&](HostThread& t) {
+        if (t.life != life) return false;
+        set_state(type, NotInitialized);
+        return true;
+    });
 }
 
 ThreadType* GetCurrentThread() { return current_thread(); }
@@ -666,7 +753,9 @@ extern "C" {
 int nnsdk_list_threads(pthread_t* out, int max) {
     int n = 0;
     g_threads.for_each([&](HostThread& t) {
-        if (t.started && !t.joined && n < max && !pthread_equal(t.pthread, pthread_self())) out[n++] = t.pthread;
+        std::lock_guard lock(t.life->m);
+        if (t.life->started && !t.life->finished && n < max && !pthread_equal(t.life->pthread, pthread_self()))
+            out[n++] = t.life->pthread;
     });
     return n;
 }

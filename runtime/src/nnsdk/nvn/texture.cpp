@@ -271,6 +271,7 @@ nvn::Boolean nvnSamplerInitialize(void* sampler, const SamplerDesc* b) {
     nvn::Sampler* s = g_samplers.get(sampler);
     if (!s) s = &g_samplers.create(sampler);
     if (s->vk) nvn::retire_sampler(s->vk);
+    if (s->vk_flat) nvn::retire_sampler(s->vk_flat);
     *s = nvn::Sampler{};
     s->desc = *b;
     return 1;
@@ -280,6 +281,8 @@ void nvnSamplerFinalize(void* sampler) {
     if (nvn::Sampler* s = g_samplers.get(sampler)) {
         if (s->vk) nvn::retire_sampler(s->vk);
         s->vk = VK_NULL_HANDLE;
+        if (s->vk_flat) nvn::retire_sampler(s->vk_flat);
+        s->vk_flat = VK_NULL_HANDLE;
     }
 }
 

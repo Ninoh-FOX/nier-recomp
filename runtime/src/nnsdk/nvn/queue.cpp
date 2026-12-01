@@ -1,3 +1,6 @@
+#include "nnsdk/host.h"
+#include "nnsdk/runtime.h"
+#include <unistd.h>
 // nvnQueue* y nvnSync*. Enviar comandos los graba y envía a Vulkan al momento (executor.cpp), sin
 // esperar a la GPU; un NVNsync recuerda el último envío al hacer FenceSync y esperar el sync es esperar
 // a ese envío. Adquirir textura de la ventana es rotar.
@@ -6,6 +9,7 @@
 
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
+#include "nnsdk/nvn/vk.h"
 
 namespace {
 
@@ -22,7 +26,7 @@ struct Sync {
 };
 
 // NVNsyncWaitResult.
-constexpr int kSyncAlreadySignaled = 0, kSyncConditionSatisfied = 1, kSyncTimeoutExpired = 2;
+constexpr int kSyncAlreadySignaled = 0, kSyncConditionSatisfied = 1, kSyncTimeoutExpired = 2, kSyncFailed = 3;
 constexpr int kWindowAcquireSuccess = 0;
 
 nvn::Objects<Queue> g_queues;
@@ -70,6 +74,13 @@ void nvnQueuePresentTexture(void*, void* window, int index) {
         nvn::pin_critical_thread();
     }
     nvn::refresh_critical_threads();
+    // En segundo plano y con la ventana ya soltada, el juego se queda aquí parado hasta volver (o cerrarse).
+    if (NnsdkWindow* s = nnsdk::host().window_state)
+        while (s->background && !s->closing && !s->save_pending && !s->window.load() && s->done.load() == s->serial.load()) {
+            s->frozen = true;
+            usleep(20'000);
+        }
+    if (NnsdkWindow* s = nnsdk::host().window_state) s->frozen = false;
     if (nvn::Window* w = nvn::g_windows.get(window)) nvn::queue_present(*w, index);
 }
 
@@ -79,10 +90,12 @@ nvn::Boolean nvnSyncInitialize(void* sync, void*) {
 }
 void nvnSyncFinalize(void* sync) { g_syncs.destroy(sync); }
 int nvnSyncWait(const void* sync, uint64_t timeout_ns) {
+    if (nvn::gpu_failed()) return kSyncFailed;
     Sync* s = g_syncs.get(sync);
     if (!s || !s->submit) return kSyncAlreadySignaled;
     if (nvn::wait_submit(s->submit, 0)) return kSyncAlreadySignaled;
-    return nvn::wait_submit(s->submit, timeout_ns) ? kSyncConditionSatisfied : kSyncTimeoutExpired;
+    if (nvn::wait_submit(s->submit, timeout_ns)) return kSyncConditionSatisfied;
+    return nvn::gpu_failed() ? kSyncFailed : kSyncTimeoutExpired;
 }
 
 int nvnWindowAcquireTexture(void* window, void*, int* index) {

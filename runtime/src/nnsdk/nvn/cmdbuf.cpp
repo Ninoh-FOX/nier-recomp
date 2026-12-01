@@ -1,3 +1,4 @@
+#include <atomic>
 // nvnCommandBuffer*: graba los comandos en una CommandList propia (commands.h). La memoria de
 // comandos y de control que aporta el juego no se usa; el handle que recibe es el puntero a la lista.
 
@@ -325,9 +326,19 @@ void nvnCommandBufferSetScissors(void* cmd, int first, int count, const int* rec
 }
 void nvnCommandBufferSetDepthRange(void* cmd, float n, float f) { record(cmd, cmd::DepthRange{n, f}); }
 // Sin equivalente directo o sin efecto visible todavía: se ignoran.
-void nvnCommandBufferSetDepthBounds(void*, nvn::Boolean, float, float) {}
-void nvnCommandBufferSetDepthClamp(void*, nvn::Boolean) {}
-void nvnCommandBufferSetPolygonOffsetClamp(void*, float, float, float) {}
+void nvnCommandBufferSetDepthBounds(void*, nvn::Boolean on, float lo, float hi) {
+    static std::atomic<bool> seen{false};
+    if (on && !seen.exchange(true)) NVN_LOG("NO APLICADO: depth bounds %g..%g\n", lo, hi);
+}
+void nvnCommandBufferSetDepthClamp(void*, nvn::Boolean on) {
+    static std::atomic<bool> seen{false};
+    if (on && !seen.exchange(true)) NVN_LOG("NO APLICADO: depth clamp activado\n");
+}
+void nvnCommandBufferSetPolygonOffsetClamp(void*, float factor, float units, float clamp) {
+    static std::atomic<int> left{16};  // DEPURACIÓN
+    if ((factor != 0 || units != 0) && left.load(std::memory_order_relaxed) > 0 && left.fetch_sub(1) > 0)
+        NVN_LOG("NO APLICADO: polygon offset %g %g %g\n", factor, units, clamp);
+}
 void nvnCommandBufferSetShaderScratchMemory(void*, const void*, int64_t, size_t) {}
 void nvnCommandBufferSaveZCullData(void*, uint64_t, size_t) {}
 void nvnCommandBufferRestoreZCullData(void*, uint64_t, size_t) {}

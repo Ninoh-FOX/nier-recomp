@@ -1,3 +1,5 @@
+#include <atomic>
+#include <time.h>
 // nn::fs sobre carpetas de la Flip. Cada punto de montaje del juego ("rom:", "save:"…) se
 // traduce a una carpeta bajo NIER_DATA (por defecto /sdcard/NieR):
 //   rom:  -> romfs/      (RomFS del juego con el update aplicado)
@@ -20,6 +22,8 @@
 #include <vector>
 
 #include "nnsdk/rutas.h"
+#include "nnsdk/runtime.h"
+#include "nnsdk/host.h"
 #include "nnsdk/types.h"
 
 namespace nn {
@@ -69,11 +73,31 @@ int g_logged_opens = 0;
 struct File {
     int fd;
     int mode;
+    bool save;
 };
 struct Directory {
     std::vector<DirectoryEntry> entries;
     size_t next = 0;
 };
+
+// Transacciones de la partida. Cada cambio (y el Commit) se hace entero con g_save_m tomado, así que quien lo tiene sabe
+// que no hay ninguno a medias; g_save_dirty: hay cambios sin Commit; g_save_closed: la app se cierra y no se admite ninguno
+// más. Cuenta lo que se resuelve por el montaje de la partida (<datos>/save).
+std::mutex g_save_m;
+bool g_save_dirty = false;
+void save_dirty_locked(bool on) {
+    g_save_dirty = on;
+    if (NnsdkWindow* w = nnsdk::host().window_state) w->save_pending = on;
+}
+bool g_save_closed = false;
+
+// Sin esperar nunca (la llama el hilo que atiende a Android): con algo en curso o sin Commit, no.
+bool try_close() {
+    std::unique_lock lock(g_save_m, std::try_to_lock);
+    if (!lock || g_save_dirty) return false;
+    g_save_closed = true;
+    return true;
+}
 
 std::string data_dir() {
     const char* env = getenv("NIER_DATA");
@@ -94,15 +118,41 @@ void mount(const char* name, const std::string& dir) {
 }
 
 // "rom:/data/a.dat" -> "<carpeta de rom>/data/a.dat". Vacío si el punto de montaje no existe.
-std::string host_path(const char* path) {
+// Los componentes vacíos y "." sobran, y ".." no se admite: la ruta no sale del montaje, que es quien dice si es partida.
+std::string host_path(const char* path, bool* save = nullptr) {
     const char* colon = strchr(path, ':');
     if (!colon) return {};
-    std::lock_guard lock(g_mounts_m);
-    auto it = g_mounts.find(std::string(path, colon - path));
-    if (it == g_mounts.end()) return {};
-    const char* rest = colon + 1;
-    while (*rest == '/') rest++;
-    return it->second + "/" + rest;
+    std::string out;
+    {
+        std::lock_guard lock(g_mounts_m);
+        auto it = g_mounts.find(std::string(path, colon - path));
+        if (it == g_mounts.end()) return {};
+        out = it->second;
+    }
+    if (save) *save = out == data_dir() + "/save";
+    for (const char* p = colon + 1; *p;) {
+        const char* e = strchr(p, '/');
+        const std::string part(p, e ? static_cast<size_t>(e - p) : strlen(p));
+        p += part.size() + (e ? 1 : 0);
+        if (part.empty() || part == ".") continue;
+        if (part == "..") return {};
+        out += "/" + part;
+    }
+    return out;
+}
+
+// Un cambio en la partida: candado mientras dura, y queda pendiente de Commit aunque falle (pudo quedarse a medias).
+template <typename Fn>
+Result change(bool save, Fn fn) {
+    bool touched = true;
+    if (!save) return fn(touched);
+    std::lock_guard lock(g_save_m);
+    if (g_save_closed) return kTargetNotFound;
+    const bool before = g_save_dirty;
+    save_dirty_locked(true);
+    const Result r = fn(touched);
+    if (!touched) save_dirty_locked(before);
+    return r;
 }
 
 void log_open(const char* path, bool ok) {
@@ -153,7 +203,20 @@ Result MountSaveData(const char* name, const account::Uid& uid) {
 }
 Result Commit(const char* name) {
     printf("[fs] commit %s\n", name);
+    bool save = false;
+    {
+        std::lock_guard lock(g_mounts_m);
+        const auto it = g_mounts.find(name);
+        save = it != g_mounts.end() && it->second == data_dir() + "/save";
+    }
+    if (!save) {
+        sync();
+        return ResultSuccess;
+    }
+    std::lock_guard lock(g_save_m);
+    if (g_save_closed) return kTargetNotFound;
     sync();
+    save_dirty_locked(false);
     return ResultSuccess;
 }
 void Unmount(const char* name) {
@@ -162,12 +225,13 @@ void Unmount(const char* name) {
 }
 
 Result OpenFile(FileHandle* out, const char* path, int mode) {
-    std::string p = host_path(path);
+    bool save = false;
+    std::string p = host_path(path, &save);
     int flags = (mode & kOpenWrite) ? O_RDWR : O_RDONLY;
     int fd = p.empty() ? -1 : open(p.c_str(), flags | O_CLOEXEC);
     log_open(path, fd >= 0);
     if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
-    out->handle = new File{fd, mode};
+    out->handle = new File{fd, mode, save};
     return ResultSuccess;
 }
 void CloseFile(FileHandle h) {
@@ -187,6 +251,10 @@ Result ReadFile(FileHandle h, int64_t offset, void* buffer, size_t size) {
 Result WriteFile(FileHandle h, int64_t offset, const void* buffer, size_t size, const WriteOption&) {
     auto* f = static_cast<File*>(h.handle);
     if (!(f->mode & (kOpenWrite | kOpenAppend))) return kTargetNotFound;
+    if (!f->save) return pwrite(f->fd, buffer, size, offset) == static_cast<ssize_t>(size) ? ResultSuccess : from_errno();
+    std::lock_guard lock(g_save_m);
+    if (g_save_closed) return kTargetNotFound;
+    save_dirty_locked(true);  // antes: una escritura corta también deja la partida a medias
     return pwrite(f->fd, buffer, size, offset) == static_cast<ssize_t>(size) ? ResultSuccess : from_errno();
 }
 Result FlushFile(FileHandle h) {
@@ -200,25 +268,39 @@ Result GetFileSize(int64_t* out, FileHandle h) {
     return ResultSuccess;
 }
 Result SetFileSize(FileHandle h, int64_t size) {
-    return ftruncate(static_cast<File*>(h.handle)->fd, size) == 0 ? ResultSuccess : from_errno();
+    auto* f = static_cast<File*>(h.handle);
+    return change(f->save, [&](bool&) -> Result { return ftruncate(f->fd, size) == 0 ? ResultSuccess : from_errno(); });
 }
 
 Result CreateFile(const char* path, int64_t size) {
-    std::string p = host_path(path);
+    bool save = false;
+    std::string p = host_path(path, &save);
     printf("[fs] crea %s (%lld bytes)\n", path, static_cast<long long>(size));
-    int fd = p.empty() ? -1 : open(p.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0664);
-    if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
-    int ok = ftruncate(fd, size);
-    close(fd);
-    return ok == 0 ? ResultSuccess : from_errno();
+    return change(save, [&](bool& touched) -> Result {
+        int fd = p.empty() ? -1 : open(p.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0664);
+        touched = fd >= 0;
+        if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
+        const bool ok = ftruncate(fd, size) == 0;
+        const Result r = ok ? ResultSuccess : from_errno();
+        close(fd);
+        return r;
+    });
 }
 Result DeleteFile(const char* path) {
-    std::string p = host_path(path);
-    return !p.empty() && unlink(p.c_str()) == 0 ? ResultSuccess : from_errno();
+    bool save = false;
+    std::string p = host_path(path, &save);
+    return change(save, [&](bool& touched) -> Result {
+        touched = !p.empty() && unlink(p.c_str()) == 0;
+        return touched ? ResultSuccess : p.empty() ? kPathNotFound : from_errno();
+    });
 }
 Result RenameFile(const char* from, const char* to) {
-    std::string a = host_path(from), b = host_path(to);
-    return !a.empty() && !b.empty() && rename(a.c_str(), b.c_str()) == 0 ? ResultSuccess : from_errno();
+    bool sa = false, sb = false;
+    std::string a = host_path(from, &sa), b = host_path(to, &sb);
+    return change(sa || sb, [&](bool& touched) -> Result {
+        touched = !a.empty() && !b.empty() && rename(a.c_str(), b.c_str()) == 0;
+        return touched ? ResultSuccess : a.empty() || b.empty() ? kPathNotFound : from_errno();
+    });
 }
 Result GetEntryType(DirectoryEntryType* out, const char* path) {
     std::string p = host_path(path);
@@ -266,3 +348,39 @@ Result ReadDirectory(int64_t* out, DirectoryEntry* entries, DirectoryHandle h, i
 }
 
 }  // namespace nn::fs
+
+// fopen del juego. En la Switch la libc entiende los montajes de nn::fs ("rom:/…"); la de bionic no, y devolvía NULL: así se
+// precarga la iluminación global (rom:/Enlighten/*.enlMeta y *.rss) y sin ella los interiores se iluminaban con el cubo de
+// cielo. Solo lectura: lo que escribe pasa por nn::fs (el candado de la partida). fread, fseek… son las de bionic, como el
+// FILE que se devuelve. imports.cpp enlaza aquí "fopen": con ese nombre, también pasarían por ella las llamadas propias.
+extern "C" __attribute__((visibility("default"))) FILE* nnsdk_fopen(const char* path, const char* mode) {
+    if (!path || !mode) {
+        errno = EINVAL;
+        return nullptr;
+    }
+    const std::string p = host_path(path);
+    if (p.empty() && !strncmp(path, "rom:", 4)) {  // montaje ausente o ruta que se sale de él
+        errno = ENOENT;
+        return nullptr;
+    }
+    if (p.empty()) return fopen(path, mode);  // no es de un montaje
+    if (strcmp(mode, "r") && strcmp(mode, "rb")) {
+        errno = EROFS;
+        return nullptr;
+    }
+    FILE* f = fopen(p.c_str(), "rbe");
+    if (!f) {
+        const int error = errno;
+        static std::atomic<int> failed{0};
+        if (failed++ < 20) printf("[fs] fopen %s: errno %d\n", path, error);
+        errno = error;
+    }
+    return f;
+}
+
+// Desde nnsdk_attach, antes de arrancar el juego.
+namespace nnsdk {
+void publish_save_gate() {
+    if (NnsdkWindow* w = host().window_state) w->try_close = &try_close;
+}
+}  // namespace nnsdk

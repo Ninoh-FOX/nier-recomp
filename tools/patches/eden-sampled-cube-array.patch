@@ -1,0 +1,14 @@
+--- a/src/shader_recompiler/backend/spirv/emit_spirv.cpp
++++ b/src/shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -477,6 +477,11 @@
+         ctx.AddCapability(spv::Capability::DerivativeControl);
+     }
+     // TODO: Track this usage
++    for (const auto& desc : info.texture_descriptors)
++        if (desc.type == TextureType::ColorArrayCube) {  // sampled cube arrays need their own capability
++            ctx.AddCapability(spv::Capability::SampledCubeArray);
++            break;
++        }
+     ctx.AddCapability(spv::Capability::ImageGatherExtended);
+     ctx.AddCapability(spv::Capability::ImageQuery);
+     ctx.AddCapability(spv::Capability::SampledBuffer);

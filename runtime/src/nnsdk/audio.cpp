@@ -16,6 +16,8 @@
 #include <unordered_map>
 
 #include "nnsdk/audio_cola.h"
+#include "nnsdk/host.h"
+#include "nnsdk/runtime.h"
 #include "nnsdk/os.h"
 #include "nnsdk/types.h"
 #include "nnsdk/nvn/flags.h"
@@ -174,10 +176,15 @@ public:
         AudioOutBuffer* b = nullptr;
         char informe[640];
         informe[0] = 0;
-        const bool cont = continuidad();
+        const bool continuo = continuidad();
         {
             std::lock_guard lock(m_);
             const int64_t t = ahora_ns();
+            // Congelado: tampoco consume el reloj de reserva, ni acumula para después.
+            const NnsdkWindow* state = nnsdk::host().window_state;
+            const bool frozen = state && state->frozen;
+            if (frozen) reloj_.ultimo_ns = t, reloj_.resto = 0;
+            const bool cont = continuo && !frozen;
             const int64_t last_cb = last_callback_ns_.load(std::memory_order_relaxed);
             if (size_t n = cont ? reloj_.frames(t, last_cb, kSampleRate) : 0) {  // audio_v1: sin reloj de reserva
                 reserva_frames_ += cola_.descartar(n);
@@ -308,8 +315,16 @@ aaudio_data_callback_result_t SharedStream::callback(AAudioStream*, void* user, 
     if (before && t - before > self->max_gap_ns_.load(std::memory_order_relaxed))
         self->max_gap_ns_.store(t - before, std::memory_order_relaxed);
     std::lock_guard lock(self->m_);
+    // Con el juego ya congelado, silencio sin consumir la cola: el reloj de Wwise también se para. Hasta entonces
+    // (pausa pedida, ventana sin soltar) se consume y se devuelven buffers, o el juego no llegaría a presentar.
+    const NnsdkWindow* state = nnsdk::host().window_state;
+    if (state && state->frozen) {
+        memset(audio, 0, size_t(frames) * kStreamChannels * sizeof(int16_t));
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
     const size_t n = self->cola_.leer(static_cast<int16_t*>(audio), size_t(frames));
     self->liberar_locked();
+    if (state && state->background) memset(audio, 0, size_t(frames) * kStreamChannels * sizeof(int16_t));
     self->frames_ += frames;
     self->frames_datos_ += n;
     if (n < size_t(frames) && self->active_ && self->active_->started) self->huecos_++;

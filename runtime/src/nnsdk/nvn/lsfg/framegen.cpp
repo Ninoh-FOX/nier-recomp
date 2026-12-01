@@ -236,7 +236,7 @@ void FrameGen::poll_slots() {
         if (!slots_[i].pending) continue;
         VkResult r = vkGetFenceStatus(vk()->device, slots_[i].done);
         if (r == VK_SUCCESS) collect(i);
-        else if (r != VK_NOT_READY) return disable(std::string("vkGetFenceStatus: ") + vk_result_name(r));
+        else if (r != VK_NOT_READY) return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkGetFenceStatus: ") + vk_result_name(r));
     }
 }
 
@@ -260,7 +260,7 @@ void FrameGen::reap(bool wait) {
     if (n) {
         VkResult r = vkWaitForFences(vk()->device, n, fences, VK_TRUE, wait ? kRetireWaitNs : 0);
         if (r == VK_TIMEOUT) return;
-        if (r != VK_SUCCESS) return disable(std::string("vkWaitForFences: ") + vk_result_name(r));
+        if (r != VK_SUCCESS) return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkWaitForFences: ") + vk_result_name(r));
         for (int i = 0; i < kSlots; i++)
             if (slots_[i].pending && slots_[i].chain == retired_) collect(i);
     }
@@ -652,7 +652,7 @@ void FrameGen::present(Window& w, Texture* t) {
             warm_ = 0;
             return;
         }
-        if (r != VK_SUCCESS) return disable(std::string("vkWaitForFences: ") + vk_result_name(r));
+        if (r != VK_SUCCESS) return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkWaitForFences: ") + vk_result_name(r));
         collect(index);
     }
     const uint64_t n = warm_;
@@ -662,7 +662,7 @@ void FrameGen::present(Window& w, Texture* t) {
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, s.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) generate = true;
         else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++;
-        else return disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
+        else return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
     } else {
         warming_++;
     }
@@ -681,8 +681,9 @@ void FrameGen::present(Window& w, Texture* t) {
     si[1].signalSemaphoreCount = 1;
     si[1].pSignalSemaphores = &s.rendered;
     vkResetFences(c->device, 1, &s.done);
+    gpu_check();
     if (VkResult r = vkQueueSubmit(c->queue, generate ? 2 : 1, si, s.done); r != VK_SUCCESS)
-        return disable(std::string("vkQueueSubmit: ") + vk_result_name(r));
+        return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkQueueSubmit: ") + vk_result_name(r));
     s.pending = true;
     s.timed = queries_ != VK_NULL_HANDLE;
     s.chain = chain_;
@@ -705,9 +706,10 @@ void FrameGen::present(Window& w, Texture* t) {
         pi.pNext = &times;
     }
     const int64_t queued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    gpu_check();
     VkResult r = vkQueuePresentKHR(c->queue, &pi);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
-        return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
+        return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
     generated_++;
     hud::generated_frame();
     last_id_ = when.presentID;

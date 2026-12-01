@@ -32,6 +32,14 @@ struct NnsdkInput {
 struct NnsdkWindow {
     std::atomic<void*> window{nullptr};
     std::atomic<uint32_t> serial{0}, done{0};
+    std::atomic<bool> background{false};  // actividad en pausa (HOME, otra app): sin sonido
+    std::atomic<bool> frozen{false};      // el hilo que presenta está parado en segundo plano (ventana ya soltada)
+    std::atomic<bool> save_pending{false};  // hay cambios de partida sin Commit (solo informativo: no congelar)
+    // ¿Se puede cerrar ya? true: no hay transacción abierta y, desde ahora, no se admite ninguna más (fs.cpp).
+    std::atomic<bool (*)()> try_close{nullptr};
+    std::atomic<bool> closing{false};     // la actividad se cierra: nadie debe quedarse congelado
+    std::atomic<bool> gpu_failed{false};  // la GPU ha fallado (gpu_fatal): cerrar cuando no haya una partida a medias
+    std::atomic<bool> gpu_stopped{false};  // ...y el hilo que presenta ya no usa la ventana
 };
 
 struct NnsdkHost {

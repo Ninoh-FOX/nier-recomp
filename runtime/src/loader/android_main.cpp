@@ -237,6 +237,17 @@ int64_t g_edge_touch_ns = 0;
 constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
 constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
 
+NnsdkWindow g_window_state;
+
+// Una vez que dice que sí, la puerta de la partida queda cerrada (try_close toma su candado): no se vuelve a preguntar.
+bool may_close() {
+    static std::atomic<bool> yes{false};
+    bool (*f)() = g_window_state.try_close.load();
+    if (!f) return true;  // el juego aún no ha arrancado
+    if (!yes && f()) yes = true;
+    return yes;
+}
+
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
@@ -258,6 +269,28 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             }
             if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP && swallow_up) {
                 swallow_up = false;
+                return 1;
+            }
+            // Botón atrás: dos pulsaciones en 2 s cierran el juego (una sola no, para no perder la partida por un roce).
+            // <datos>/atras_es_menos: como antes, hace de "-".
+            if (access((g_data + "/atras_es_menos").c_str(), F_OK) != 0) {
+                static int64_t last = 0;
+                if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(event) == 0) {
+                    const int64_t now = AKeyEvent_getEventTime(event);
+                    if (last && now - last < 2'000'000'000) {
+                        last = 0;
+                        if (!may_close()) {
+                            printf("[entrada] atrás dos veces: hay una partida guardándose, se cancela\n");
+                            fflush(stdout);
+                            return 1;
+                        }
+                        printf("[entrada] atrás dos veces: se cierra\n");
+                        fflush(stdout);
+                        g_window_state.closing = true;
+                        ANativeActivity_finish(app->activity);
+                    }
+                    last = now;
+                }
                 return 1;
             }
         }
@@ -345,9 +378,17 @@ void* game_main(void*) {
     return nullptr;
 }
 
-NnsdkWindow g_window_state;
-
 void on_cmd(android_app* app, int32_t cmd) {
+    if (cmd == APP_CMD_PAUSE || cmd == APP_CMD_STOP) {
+        g_window_state.background = true;
+        g_key_buttons = g_axis_buttons = 0;  // si no, lo que estuviera pulsado se queda pulsado al volver
+        g_input.sticks[0] = g_input.sticks[1] = g_input.sticks[2] = g_input.sticks[3] = 0;
+        publish();
+    } else if (cmd == APP_CMD_RESUME) {
+        g_window_state.background = false;
+    } else if (cmd == APP_CMD_DESTROY) {
+        g_window_state.closing = true;
+    }
     if (cmd == APP_CMD_INIT_WINDOW && app->window) {
         g_window_state.window = app->window;
         if (!g_cfg.native_window) {  // la primera: arranca el juego
@@ -364,18 +405,43 @@ void on_cmd(android_app* app, int32_t cmd) {
         // 1,5 s, para no bloquear la app; presenta cada 33 ms).
         g_window_state.window = nullptr;
         const uint32_t serial = ++g_window_state.serial;
-        for (int k = 0; k < 150 && g_window_state.done.load() != serial; k++) usleep(10'000);
+        for (int k = 0; k < 150 && g_window_state.done.load() != serial && !g_window_state.gpu_stopped; k++) usleep(10'000);
     }
 }
 
 // Atiende a Android hasta que cierra la actividad.
-[[noreturn]] void pump(android_app* app) {
+void pump(android_app* app) {
+    bool finishing = false;
     while (!app->destroyRequested) {
+        // La GPU ha fallado (gpu_fatal): se cierra cuando la puerta de la partida queda cerrada, no antes.
+        if (!finishing && g_window_state.gpu_failed && may_close()) {
+            finishing = true;
+            g_window_state.closing = true;
+            ANativeActivity_finish(app->activity);
+        }
         android_poll_source* source = nullptr;
-        if (ALooper_pollOnce(-1, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
+        if (ALooper_pollOnce(250, nullptr, nullptr, reinterpret_cast<void**>(&source)) >= 0 && source)
             source->process(app, source);
     }
-    exit(0);
+    // Sin destructores globales: los hilos del juego siguen usando sus mutex y exit() acababa en un abort. Y nunca con una
+    // partida a medias: si la hay, este hilo termina (Android no espera) y otro sale cuando el juego haga su Commit.
+    g_window_state.closing = true;
+    if (may_close()) {
+        fflush(nullptr);
+        _exit(0);
+    }
+    static std::atomic<bool> reaper_started{false};
+    if (reaper_started.exchange(true)) return;
+    pthread_t thread{};
+    const int rc = pthread_create(&thread, nullptr, [](void*) -> void* {
+        while (!may_close()) usleep(20'000);
+        fflush(nullptr);
+        _exit(0);
+    }, nullptr);
+    if (rc == 0)
+        pthread_detach(thread);
+    else
+        reaper_started = false;
 }
 
 }  // namespace
@@ -418,6 +484,11 @@ void on_window_focus(ANativeActivity* activity, int focused) {
 }
 
 void android_main(android_app* app) {
+    if (g_window_state.closing) {  // se vuelve a abrir mientras el proceso anterior acaba de guardar: otra vez en un momento
+        ANativeActivity_finish(app->activity);
+        pump(app);
+        return;
+    }
     // Lo primero: el hilo principal sigue con onCreate/onResume mientras tanto y el foco llega mucho después.
     if (!g_glue_focus) {
         g_glue_focus = app->activity->callbacks->onWindowFocusChanged;
@@ -432,14 +503,25 @@ void android_main(android_app* app) {
         __android_log_print(ANDROID_LOG_ERROR, "NieR", "sin carpeta del juego: abre la app desde su icono");
         ANativeActivity_finish(app->activity);
         pump(app);
+        return;
     }
     setenv("NIER_DATA", g_data.c_str(), 1);
     // Para el teclado de nnsdk (teclado_android.cpp): la VM y la actividad, que es una referencia global mientras vive.
     char puntero[32];
     snprintf(puntero, sizeof puntero, "%p", static_cast<void*>(app->activity->vm));
     setenv("NIER_JAVA_VM", puntero, 1);
-    snprintf(puntero, sizeof puntero, "%p", static_cast<void*>(app->activity->clazz));
-    setenv("NIER_ACTIVIDAD", puntero, 1);
+    {
+        // Referencia propia: android_main puede retornar (cierre con una partida a medias) y la de la actividad caduca.
+        JavaVM* vm = app->activity->vm;
+        JNIEnv* env = nullptr;
+        bool attached = false;
+        if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED)
+            attached = vm->AttachCurrentThread(&env, nullptr) == JNI_OK;
+        jobject ref = env ? env->NewGlobalRef(app->activity->clazz) : nullptr;
+        snprintf(puntero, sizeof puntero, "%p", static_cast<void*>(ref));
+        setenv("NIER_ACTIVIDAD", ref ? puntero : "", 1);
+        if (attached) vm->DetachCurrentThread();
+    }
     setenv("NIER_SETUP", "1", 1);  // la carpeta sale de la pantalla de inicio: el panel del HUD ofrece cambiarla
     setenv("NIER_TRAZA_DESDE", "94", 1);  // DEPURACIÓN: también vuelca los shaders de los draws trazados desde aquí
     setenv("NIER_VOLCAR_TRAS", "", 1);  // DEPURACIÓN: RT tras esos draws
