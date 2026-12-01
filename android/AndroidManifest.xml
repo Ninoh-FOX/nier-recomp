@@ -3,7 +3,7 @@
      the game. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="io.github.iamwilmar.nierport"
-    android:versionCode="6"
+    android:versionCode="7"
     android:versionName="1.5.0">
 
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="33" />
@@ -11,6 +11,9 @@
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- Update notices: one request to the public GitHub API at start-up (switch in the settings panel). -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Rumble: nn::hid vibration on the device's motor (an empty file sin_vibracion in the game folder turns it off). -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application
         android:label="NieR:Automata port"

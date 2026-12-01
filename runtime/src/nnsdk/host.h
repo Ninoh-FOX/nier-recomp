@@ -24,6 +24,9 @@ struct NnsdkInput {
     // llega la tecla BACK): abre o cierra el panel del HUD. En los 32 bits altos, el touch_serial del toque que lo hizo; en
     // los bajos, una cuenta que sube con cada gesto.
     std::atomic<uint64_t> hud_gesture{0};
+    // Vibración: lo que el juego pide al motor (0 parado, 1..255), de nn::hid (hid.cpp) al hilo del vibrador del loader.
+    // rumble_serial sube con cada cambio, después de escribirlo, y es el futex en el que espera ese hilo.
+    std::atomic<uint32_t> rumble{0}, rumble_serial{0};
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.

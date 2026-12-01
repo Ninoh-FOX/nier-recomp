@@ -5,10 +5,15 @@
 // Se definen con su nombre mangleado: los tipos BitFlagSet<32, NpadStyleTag> se pasan por valor como
 // un uint32 y así no hay que reproducir las plantillas del SDK.
 
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #include "nnsdk/runtime.h"
 #include "nnsdk/types.h"
@@ -57,6 +62,33 @@ void fill_state(NpadState* out, uint32_t id) {
     out->attributes = kHandheldAttributes;
 }
 
+// Amplitud (0..1) y frecuencia (Hz) de las dos bandas de un actuador lineal (el juego la monta en main+0x9885ec).
+struct VibrationValue {
+    float amplitude_low, frequency_low, amplitude_high, frequency_high;
+};
+static_assert(sizeof(VibrationValue) == 0x10);
+std::mutex g_vibration_m;
+VibrationValue g_actuators[2] = {};  // izquierdo y derecho del portátil
+
+// La consola tiene un solo motor para los dos actuadores: va con el que más pida, sumando sus dos bandas (hasta 1). La
+// fuerza va de 121 a 255 con la raíz: en el primer rayo el juego pide 0,1-0,2 y con 80-112 el motor de la RP5 se movía
+// (acelerómetro: 0,15-0,40 frente a 1,23 a tope) pero no se notaba en las manos. En 16 niveles: cada cambio es una
+// vibración nueva de Android. Con g_vibration_m.
+void drive_motor() {
+    static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t));
+    NnsdkInput* in = nnsdk::host().input;
+    if (!in) return;
+    auto unit = [](float a) { return a > 0.0f ? (a < 1.0f ? a : 1.0f) : 0.0f; };  // un NaN cuenta como 0
+    float s = 0.0f;
+    for (const VibrationValue& v : g_actuators)
+        s = std::fmax(s, std::fmin(1.0f, unit(v.amplitude_low) + unit(v.amplitude_high)));
+    const uint32_t level = s > 0.0f ? static_cast<uint32_t>(std::lround(std::ceil(std::sqrt(s) * 16.0f))) : 0;
+    const uint32_t amplitude = level ? (112 + level * 9 > 255 ? 255 : 112 + level * 9) : 0;
+    if (in->rumble.exchange(amplitude) == amplitude) return;
+    in->rumble_serial.fetch_add(1);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&in->rumble_serial), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
 }  // namespace
 
 extern "C" {
@@ -99,7 +131,7 @@ void _ZN2nn3hid19GetTouchScreenStateILm1EEEvPNS0_16TouchScreenStateIXT_EEE(int64
     out[1] = 0;
 }
 
-// Vibración y sensores de movimiento: presentes pero inertes de momento.
+// Vibración (drive_motor) y sensores de movimiento (presentes pero inertes).
 int _ZN2nn3hid25GetVibrationDeviceHandlesEPNS0_21VibrationDeviceHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE(
     uint32_t* handles, int count, const uint32_t& id, uint32_t) {
     int n = count < 2 ? count : 2;
@@ -112,7 +144,16 @@ void _ZN2nn3hid22GetVibrationDeviceInfoEPNS0_19VibrationDeviceInfoERKNS0_21Vibra
     info[1] = handle & 1;  // izquierda / derecha
 }
 void _ZN2nn3hid25InitializeVibrationDeviceERKNS0_21VibrationDeviceHandleE(const uint32_t&) {}
-void _ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE(const uint32_t&, const void*) {}
+// El valor dura hasta el siguiente. El juego ya recorta las amplitudes a 0..1 (main+0x9885a4) y para con amplitud 0 a
+// 160/320 Hz (main+0x9866ec). Solo cuenta el mando portátil, el único conectado.
+void _ZN2nn3hid18SendVibrationValueERKNS0_21VibrationDeviceHandleERKNS0_14VibrationValueE(const uint32_t& handle,
+                                                                                         const VibrationValue& value) {
+    const uint32_t index = handle & 0xFF;
+    if ((handle >> 8 & 0xFF) != kNpadHandheld || index >= 2) return;
+    std::lock_guard<std::mutex> lock(g_vibration_m);
+    g_actuators[index] = value;
+    drive_motor();
+}
 
 int _ZN2nn3hid23GetSixAxisSensorHandlesEPNS0_19SixAxisSensorHandleEiRKjNS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE(
     uint32_t* handles, int count, const uint32_t& id, uint32_t) {

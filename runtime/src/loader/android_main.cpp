@@ -8,7 +8,9 @@
 #include <android/window.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
+#include <linux/futex.h>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,6 +33,7 @@ namespace {
 std::string g_data;
 RunConfig g_cfg;
 NnsdkInput g_input;
+NnsdkWindow g_window_state;
 uint64_t g_key_buttons = 0, g_axis_buttons = 0;
 
 // Bits de nn::hid::NpadButton.
@@ -231,13 +234,198 @@ void* walk(void*) {
 }
 
 
+// --- Vibración ---
+// nn::hid deja en g_input.rumble lo que el juego quiere en el motor y despierta a este hilo. El vibrador de Android solo
+// tiene API de Java: va en un hilo propio para no enganchar a Java los del juego ni hacerles esperar al sistema.
+// Cada orden es un pulso de 1 s que se renueva mientras el juego la mantenga: si algo se para, el motor calla solo. En
+// segundo plano o cerrando, parado. Si algo de Java falla, se anota y no vibra. (A partir de catherine-recomp, GPL-3.)
+constexpr jlong kPulseMs = 1000;
+constexpr int64_t kRenewNs = 800'000'000;
+constexpr int64_t kMinPulseNs = 50'000'000;  // un golpe corto se llega a notar
+
+void wake_vibrator() {
+    g_input.rumble_serial.fetch_add(1);
+    syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_input.rumble_serial), FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
+}
+
+void close_vibration() {
+    g_window_state.closing = true;
+    wake_vibrator();
+}
+
+bool vibration_paused() { return g_window_state.background || g_window_state.closing; }
+
+int64_t monotonic_ns() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec;
+}
+
+struct VibratorArgs {
+    JavaVM* vm;
+    jobject activity;  // referencia global: del que crea el hilo mientras state sea 0 o 2, y del hilo si es 1
+    std::atomic<int> state{0};  // 1 enganchado a Java, 2 no se pudo
+};
+
+void* vibrator(void* arg) {
+    pthread_setname_np(pthread_self(), "Vibrador");
+    auto* shared = static_cast<VibratorArgs*>(arg);
+    const struct { JavaVM* vm; jobject activity; } args{shared->vm, shared->activity};
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "Vibrador", nullptr};
+    if (args.vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) {
+        shared->state = 2;
+        return nullptr;
+    }
+    shared->state = 1;  // desde aquí shared es del que creó el hilo
+    // Con una excepción pendiente la siguiente llamada JNI aborta el proceso: se mira y se limpia tras cada paso.
+    bool broken = false;
+    auto check = [&](const char* step) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (!broken) printf("[vibra] %s: excepción de Java, sin vibración\n", step);
+            broken = true;
+        }
+        return !broken;
+    };
+    auto method = [&](jclass cls, const char* name, const char* signature) -> jmethodID {
+        if (broken || !cls) return nullptr;
+        jmethodID id = env->GetMethodID(cls, name, signature);
+        return check(name) ? id : nullptr;
+    };
+    jobject service = nullptr, attributes = nullptr;
+    jclass effect_class = nullptr;
+    jmethodID vibrate = nullptr, cancel = nullptr, one_shot = nullptr;
+    bool present = false;
+    {
+        jclass activity_class = env->GetObjectClass(args.activity);
+        jmethodID get_service = method(activity_class, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+        jstring name = get_service ? env->NewStringUTF("vibrator") : nullptr;
+        if (check("NewStringUTF") && name) service = env->CallObjectMethod(args.activity, get_service, name);
+        if (!check("getSystemService")) service = nullptr;
+        jclass service_class = service ? env->GetObjectClass(service) : nullptr;
+        jmethodID has_vibrator = method(service_class, "hasVibrator", "()Z");
+        vibrate = method(service_class, "vibrate", "(Landroid/os/VibrationEffect;Landroid/media/AudioAttributes;)V");
+        cancel = method(service_class, "cancel", "()V");
+        if (!broken && service_class) effect_class = env->FindClass("android/os/VibrationEffect");
+        if (!check("VibrationEffect")) effect_class = nullptr;
+        if (effect_class) one_shot = env->GetStaticMethodID(effect_class, "createOneShot", "(JI)Landroid/os/VibrationEffect;");
+        if (!check("createOneShot")) one_shot = nullptr;
+        // De juego (USAGE_GAME, 14): sin atributos, Android la toma por respuesta táctil y le aplica ese ajuste.
+        jclass builder_class = broken ? nullptr : env->FindClass("android/media/AudioAttributes$Builder");
+        if (!check("AudioAttributes")) builder_class = nullptr;
+        jmethodID init = method(builder_class, "<init>", "()V");
+        jmethodID set_usage = method(builder_class, "setUsage", "(I)Landroid/media/AudioAttributes$Builder;");
+        jmethodID build = method(builder_class, "build", "()Landroid/media/AudioAttributes;");
+        jobject builder = init && set_usage && build ? env->NewObject(builder_class, init) : nullptr;
+        if (check("AudioAttributes.Builder") && builder) {
+            env->CallObjectMethod(builder, set_usage, jint{14});
+            if (check("setUsage")) attributes = env->CallObjectMethod(builder, build);
+            if (!check("build")) attributes = nullptr;
+        }
+        if (has_vibrator && vibrate && cancel && one_shot && attributes) {
+            present = env->CallBooleanMethod(service, has_vibrator);
+            if (!check("hasVibrator")) present = false;
+            if (present) {  // cancel() ya pide el permiso: si falta, se sabe al arrancar
+                env->CallVoidMethod(service, cancel);
+                check("cancel");
+            }
+        }
+    }
+    env->DeleteGlobalRef(args.activity);
+    if (broken || !present) {
+        if (!broken) printf("[vibra] no hay vibrador: sin vibración\n");
+        args.vm->DetachCurrentThread();
+        return nullptr;
+    }
+    printf("[vibra] vibrador listo\n");
+    uint32_t applied = 0;
+    int64_t started_ns = 0, pulse_ns = 0;  // del último pulso enviado; desde cuándo vibra sin parar
+    int logged = 0;
+    auto stop = [&] {
+        env->CallVoidMethod(service, cancel);
+        check("cancel");
+        applied = 0;
+    };
+    while (!broken) {
+        // Primero el serial y luego el valor: si cambia entre medias, el futex no encuentra el serial leído y vuelve.
+        const uint32_t serial = g_input.rumble_serial.load();
+        if (g_window_state.closing) {
+            stop();
+            break;
+        }
+        const bool paused = vibration_paused();
+        const uint32_t want = paused ? 0 : g_input.rumble.load();
+        const int64_t now = monotonic_ns();
+        int64_t wait_ns = 0;  // 0: hasta que cambie algo
+        if (want == 0) {
+            if (applied && !paused && now - pulse_ns < kMinPulseNs)
+                wait_ns = kMinPulseNs - (now - pulse_ns);
+            else if (applied)
+                stop();
+        } else {
+            if (want != applied || now - started_ns >= kRenewNs) {
+                jobject effect = env->CallStaticObjectMethod(effect_class, one_shot, kPulseMs, static_cast<jint>(want));
+                if (check("createOneShot") && effect && !vibration_paused()) {
+                    env->CallVoidMethod(service, vibrate, effect, attributes);
+                    if (check("vibrate")) {
+                        if (logged < 60 && want != applied) {
+                            logged++;
+                            printf("[vibra] motor %u/255\n", want);
+                        }
+                        if (!applied) pulse_ns = now;
+                        applied = want;
+                        started_ns = now;
+                    }
+                }
+                if (effect) env->DeleteLocalRef(effect);
+                if (broken) break;
+                if (vibration_paused()) continue;  // ha cambiado mientras se mandaba: se para en la vuelta siguiente
+            }
+            wait_ns = kRenewNs - (now - started_ns);
+            if (wait_ns < 1) wait_ns = 1;
+        }
+        if (broken) break;
+        const timespec timeout{static_cast<time_t>(wait_ns / 1'000'000'000), static_cast<long>(wait_ns % 1'000'000'000)};
+        syscall(SYS_futex, reinterpret_cast<uint32_t*>(&g_input.rumble_serial), FUTEX_WAIT_PRIVATE, serial,
+                wait_ns ? &timeout : nullptr, nullptr, 0);
+    }
+    args.vm->DetachCurrentThread();
+    return nullptr;
+}
+
+void start_vibrator(android_app* app) {
+    if (access((g_data + "/sin_vibracion").c_str(), F_OK) == 0) {
+        printf("[vibra] apagada (sin_vibracion)\n");
+        return;
+    }
+    JavaVM* vm = app->activity->vm;
+    JNIEnv* env = nullptr;
+    JavaVMAttachArgs attach{JNI_VERSION_1_6, "NieR", nullptr};
+    const bool attached = vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_EDETACHED;
+    if (attached && vm->AttachCurrentThread(&env, &attach) != JNI_OK) return;
+    VibratorArgs args{vm, env ? env->NewGlobalRef(app->activity->clazz) : nullptr, {}};
+    if (env && env->ExceptionCheck()) env->ExceptionClear();
+    pthread_t thread{};
+    if (args.activity && pthread_create(&thread, nullptr, vibrator, &args) == 0) {
+        pthread_detach(thread);
+        while (args.state == 0) usleep(200);  // engancharse a Java es inmediato; args vive en esta pila
+    } else {
+        args.state = 2;
+    }
+    if (args.state == 2) {
+        if (args.activity) env->DeleteGlobalRef(args.activity);
+        printf("[vibra] no arranca el hilo: sin vibración\n");
+    }
+    if (attached) vm->DetachCurrentThread();
+}
+
 // El último toque que se posó en el borde derecho de la pantalla (su hora de Android, en ns; 0 si no hay): la tecla BACK que
 // llega poco después es el gesto de "atrás" del sistema hecho desde ese borde.
 int64_t g_edge_touch_ns = 0;
 constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
 constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
 
-NnsdkWindow g_window_state;
 
 // Una vez que dice que sí, la puerta de la partida queda cerrada (try_close toma su candado): no se vuelve a preguntar.
 bool may_close() {
@@ -286,7 +474,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                         }
                         printf("[entrada] atrás dos veces: se cierra\n");
                         fflush(stdout);
-                        g_window_state.closing = true;
+                        close_vibration();
                         ANativeActivity_finish(app->activity);
                     }
                     last = now;
@@ -384,10 +572,12 @@ void on_cmd(android_app* app, int32_t cmd) {
         g_key_buttons = g_axis_buttons = 0;  // si no, lo que estuviera pulsado se queda pulsado al volver
         g_input.sticks[0] = g_input.sticks[1] = g_input.sticks[2] = g_input.sticks[3] = 0;
         publish();
+        wake_vibrator();
     } else if (cmd == APP_CMD_RESUME) {
         g_window_state.background = false;
+        wake_vibrator();
     } else if (cmd == APP_CMD_DESTROY) {
-        g_window_state.closing = true;
+        close_vibration();
     }
     if (cmd == APP_CMD_INIT_WINDOW && app->window) {
         g_window_state.window = app->window;
@@ -416,7 +606,7 @@ void pump(android_app* app) {
         // La GPU ha fallado (gpu_fatal): se cierra cuando la puerta de la partida queda cerrada, no antes.
         if (!finishing && g_window_state.gpu_failed && may_close()) {
             finishing = true;
-            g_window_state.closing = true;
+            close_vibration();
             ANativeActivity_finish(app->activity);
         }
         android_poll_source* source = nullptr;
@@ -425,7 +615,7 @@ void pump(android_app* app) {
     }
     // Sin destructores globales: los hilos del juego siguen usando sus mutex y exit() acababa en un abort. Y nunca con una
     // partida a medias: si la hay, este hilo termina (Android no espera) y otro sale cuando el juego haga su Commit.
-    g_window_state.closing = true;
+    close_vibration();
     if (may_close()) {
         fflush(nullptr);
         _exit(0);
@@ -561,6 +751,8 @@ void android_main(android_app* app) {
         pthread_create(&thread, nullptr, walk, nullptr);
         pthread_detach(thread);
     }
+
+    start_vibrator(app);
 
     // Como cualquier juego: la pantalla no se apaga mientras corre.
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON, 0);

@@ -21,6 +21,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - Own Turnip driver (Mesa 26.2.8 + patch) in the APK, used on the Retroid Pocket 5. On KGSL a zero-timeout fence poll
 >   waited for the GPU to finish; with the fix the factory goes from about 24-27 to 30 fps on average.
 > - Render-finished semaphore per swapchain image, safer resource destruction and swapchain creation.
+> - Rumble, on the device's motor (game option, or the `sin_vibracion` file).
 > - Pausing with HOME really pauses; pressing Back twice closes the game.
 >
 > **Measured** (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no `registro`): 29.9-30.1 fps on average in ten
@@ -32,12 +33,15 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - A horizontal orange streak in the flight section has not been compared with the original.
 > - Frame generation (LSFG) was not tested with this driver.
 > - If recreating the swapchain fails when coming back from the background, the screen can stay black.
+> - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
+>   option or `sin_vibracion`) has not been verified on the device.
 > - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
 > - The *update notices* still look at the original project. This APK has a different signature: to change from one to
 >   the other you must uninstall first. Game files and saves live in your own folder and are not removed by that, but
 >   make a backup first.
 >
-> **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices.
+> **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices;
+> `sin_vibracion` turns the rumble off. All are read at start-up.
 
 ## Status
 
@@ -183,7 +187,7 @@ components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY
 ## En español
 
 **Esto es un fork** de IamWilmar/nier-recomp v1.5.0 para la Retroid Pocket 5: luces, sombras y tono corregidos, efectos
-de sonido Opus, balas rellenas, driver Turnip propio (~30 fps de media en la fábrica, en Fácil, con un 0,7-14,8 % de
+de sonido Opus, balas rellenas, vibración, driver Turnip propio (~30 fps de media en la fábrica, en Fácil, con un 0,7-14,8 % de
 fotogramas de más de 40 ms), HOME pausa de verdad y Atrás dos veces cierra. La firma es distinta de la del original: hay
 que desinstalar antes de cambiar de una APK a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los
 límites conocidos están en la nota del principio.
