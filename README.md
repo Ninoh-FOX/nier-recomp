@@ -31,7 +31,12 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - Some unevenness of frame pacing, as measured above.
 > - An earlier build with this driver had one recovered GPU hang whose cause is unknown; none seen since.
 > - A horizontal orange streak in the flight section has not been compared with the original.
-> - Frame generation (LSFG) was not tested with this driver.
+> - Frame generation (LSFG, optional, off by default) **was tested** with this driver on 2026-12-02: it works, but
+>     - in menus it interpolates the menu together with the game, so moving the cursor or changing text can show
+>       doubled numbers and letters and bent lines for a moment (it does not happen with LSFG off);
+>     - in heavy open areas the GPU has no room for it: the guard keeps switching it off, so it stays close to 30 fps;
+>     - one recovered GPU hang was seen with LSFG on (cause not identified). If you want clean text or the most
+>       stability, leave it off.
 > - If recreating the swapchain fails when coming back from the background, the screen can stay black.
 > - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
 >   option or `sin_vibracion`) has not been verified on the device.
@@ -129,7 +134,7 @@ at start-up.
 
 | Name | Effect |
 |---|---|
-| `lsfg/` | Frame generation (Lossless Scaling's LSFG) to show ~60 fps. Needs **your own** `Lossless.dll` from the Windows app *Lossless Scaling* (sold on Steam), copied into that `lsfg` folder or to `Download/Lossless.dll`. Not included here. |
+| `lsfg/` | Frame generation (Lossless Scaling's LSFG) to show ~60 fps. Needs **your own** `Lossless.dll` from the Windows app *Lossless Scaling* (sold on Steam), copied into that `lsfg` folder or to `Download/Lossless.dll`. Not included here. Tested: menus can show doubled text while the cursor moves (see *Known limits*). |
 | `sin_fps` | Hides the FPS counter (the same switch as in the settings panel). |
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
