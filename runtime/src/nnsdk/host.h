@@ -5,9 +5,12 @@
 #include <stdint.h>
 
 #include <atomic>
+#include <mutex>
 
 // Mando de la Flip, ya en términos de la Switch: lo escribe el loader con los eventos de Android y lo
 // lee nn::hid (modo portátil).
+constexpr uint32_t kHudFree = 0, kHudModal = 1, kHudReleasing = 2;
+
 struct NnsdkInput {
     std::atomic<uint64_t> buttons{0};  // bits de nn::hid::NpadButton (A 0, B 1, X 2, Y 3 …)
     std::atomic<int32_t> sticks[4] = {};  // izquierdo x, y; derecho x, y; -32767..32767, y positivo arriba
@@ -27,6 +30,19 @@ struct NnsdkInput {
     // Vibración: lo que el juego pide al motor (0 parado, 1..255), de nn::hid (hid.cpp) al hilo del vibrador del loader.
     // rumble_serial sube con cada cambio, después de escribirlo, y es el futex en el que espera ese hilo.
     std::atomic<uint32_t> rumble{0}, rumble_serial{0};
+    // La pantalla de logros del HUD (nvn/hud_logros.cpp) tiene el mando: nn::hid da al juego botones y sticks en reposo
+    // (sin las pulsaciones retenidas en latched) mientras no sea kHudFree. kHudModal lo pone el HUD al abrirla; al cerrarla
+    // (el HUD, o el loader al irse a segundo plano o perder la ventana) pasa a kHudReleasing, y nn::hid la deja en
+    // kHudFree cuando no queda nada pulsado (sin depender de que se presente otro frame).
+    std::atomic<uint32_t> hud_captures{0};
+    // La tecla BACK de Android con la pantalla de logros abierta: el loader no la usa para cerrar la app y sube esta
+    // cuenta; el HUD cierra la pantalla. hud_cancel: el loader pide al HUD que la dé por cerrada (segundo plano, ventana).
+    std::atomic<uint32_t> hud_back{0}, hud_cancel{0};
+    // Con hud_mutex: el loader dice si la pantalla de logros puede abrirse (en primer plano y con ventana) y, al quitarlo,
+    // cancela la captura; el HUD solo la toma (kHudModal) con el candado y hud_allowed. Así no queda capturado el mando
+    // por un frame que se presentaba justo al irse a segundo plano.
+    std::mutex hud_mutex;
+    std::atomic<bool> hud_allowed{true};  // se escribe con hud_mutex; nnsdk_logros_sonido lo lee sin él
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.
@@ -61,6 +77,8 @@ struct NnsdkHost {
     NnsdkInput* input;
     // La ventana actual (nullptr en la terminal: la de native_window no cambia).
     NnsdkWindow* window_state;
+    // Dónde está main en memoria (para leer el estado del menú de pausa y el idioma: nnsdk/logros.h).
+    uintptr_t main_base;
     // DEPURACIÓN: el próximo acceso a la página de addr se registra (pc, lr, backtrace) y se deja pasar.
     void (*watch_writes)(uint64_t addr);
 };

@@ -29,8 +29,9 @@ void real_frame(int64_t now_ns);
 // lsfg/framegen.cpp: se presentó un frame generado.
 void generated_frame();
 // Copia el HUD sobre la imagen del swapchain, que está en TRANSFER_DST_OPTIMAL (entre el blit y la barrera a
-// PRESENT_SRC). format es el del swapchain: solo se dibuja si es RGBA8 o BGRA8.
-void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format);
+// PRESENT_SRC). format es el del swapchain: solo se dibuja si es RGBA8 o BGRA8. done: el fence que señalará el envío de cmd
+// (los buffers de los logros no se reutilizan hasta que lo esté).
+void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format, VkFence done);
 // window.cpp: los usos con los que se creó el swapchain (la captura del reporte necesita TRANSFER_SRC).
 void swapchain_usage(uint32_t usage);
 

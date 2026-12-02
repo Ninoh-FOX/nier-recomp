@@ -14,6 +14,7 @@
 
 #include "loader/crash.h"
 #include "loader/imports.h"
+#include "loader/logros.h"
 #include "loader/nso.h"
 #include "nnsdk/host.h"
 
@@ -36,6 +37,20 @@ uint32_t npdm_stack_size(const std::string& path) {
     uint32_t v;
     memcpy(&v, buf + 0x1C, sizeof v);
     return v;
+}
+
+// Build ID del NSO (bytes 0x40-0x53 de la cabecera), en hexadecimal.
+std::string nso_build_id(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    unsigned char buf[0x54] = {};
+    if (!f.read(reinterpret_cast<char*>(buf), sizeof buf)) return {};
+    std::string hex;
+    char b[3];
+    for (int k = 0x40; k < 0x54; k++) {
+        snprintf(b, sizeof b, "%02x", buf[k]);
+        hex += b;
+    }
+    return hex;
 }
 
 template <typename Fn>
@@ -85,7 +100,11 @@ int nier_run(const RunConfig& cfg) {
            g_main.symbols.size(), g_main.relocs.size());
 
     auto resolve = [&](const ElfSym& s) { return resolve_import(s, have_sdk ? &g_sdk : nullptr); };
-    if (!relocate(g_main, resolve, err) || !protect(g_main, err)) die(err);
+    if (!relocate(g_main, resolve, err)) die(err);
+    // Sin el gancho (otra versión de main) tampoco se leen el menú ni el idioma: sus direcciones son las de 1.0.2.
+    const bool achievements = install_achievement_hook(g_main, nso_build_id(cfg.exefs + "/main"));
+    if (achievements) install_menu_sound_hook(g_main);
+    if (!protect(g_main, err)) die(err);
     report_imports(cfg.list_stubs);
 
     NnsdkHost host{};
@@ -99,6 +118,7 @@ int nier_run(const RunConfig& cfg) {
     host.native_window = cfg.native_window;
     host.input = cfg.input;
     host.window_state = cfg.window_state;
+    host.main_base = achievements ? g_main.addr(0) : 0;
     if (!host.game_malloc || !host.game_free || !host.game_new || !host.game_delete)
         die("main no exporta malloc/free/new/delete");
     reinterpret_cast<void (*)(const NnsdkHost*)>(nnsdk_symbol("nnsdk_attach"))(&host);

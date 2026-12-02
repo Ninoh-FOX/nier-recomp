@@ -16,6 +16,8 @@ add_library(nnsdk SHARED
   src/nnsdk/fs.cpp
   src/nnsdk/hid.cpp
   src/nnsdk/libc.cpp
+  src/nnsdk/logros.cpp
+  src/nnsdk/logros_datos.cpp
   src/nnsdk/mem.cpp
   src/nnsdk/movie.cpp
   src/nnsdk/oe.cpp
@@ -43,6 +45,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/vk_jump.S
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
+  src/nnsdk/nvn/hud_logros.cpp
   src/nnsdk/nvn/fsr.cpp
   src/nnsdk/os.cpp
   src/nnsdk/vi.cpp
@@ -66,6 +69,20 @@ endforeach()
 set(OPUS_PRESUME_NEON ON CACHE BOOL "" FORCE)  # arm64: NEON siempre, sin detección en tiempo de ejecución
 add_subdirectory(${OPUS_DIR} ${CMAKE_CURRENT_BINARY_DIR}/opus EXCLUDE_FROM_ALL)
 target_link_libraries(nnsdk PRIVATE opus)
+# astc-encoder de ARM (Apache-2.0, third_party/astc-encoder con tools/setup.sh), solo para descomprimir: los iconos de los
+# logros (ASTC 6x6) se decodifican una vez en la CPU (nnsdk/logros_datos.cpp). Estática y sin exportar.
+set(ASTC_DIR ${CMAKE_CURRENT_LIST_DIR}/../third_party/astc-encoder/Source)
+if(NOT EXISTS ${ASTC_DIR}/astcenc.h)
+  message(FATAL_ERROR "Falta third_party/astc-encoder (5.7.1): tools/setup.sh")
+endif()
+file(GLOB ASTC_SOURCES ${ASTC_DIR}/astcenc_*.cpp)
+list(FILTER ASTC_SOURCES EXCLUDE REGEX "astcenccli_")
+add_library(astcdec STATIC ${ASTC_SOURCES})
+target_include_directories(astcdec PUBLIC ${ASTC_DIR})
+target_compile_definitions(astcdec PUBLIC ASTCENC_DECOMPRESSOR=1 ASTCENC_NEON=1 ASTCENC_SSE=0 ASTCENC_AVX=0
+                           ASTCENC_POPCNT=0 ASTCENC_F16C=0 ASTCENC_SVE=0)
+target_compile_options(astcdec PRIVATE -O2 -w)
+target_link_libraries(nnsdk PRIVATE astcdec)
 target_link_libraries(nnsdk PRIVATE adrenotools android mediandk aaudio)
 # Su libc++ estática no se exporta: el juego debe usar una sola copia de libc++abi (la del loader).
 target_link_options(nnsdk PRIVATE -Wl,--exclude-libs,ALL)
@@ -73,6 +90,7 @@ target_link_options(nnsdk PRIVATE -Wl,--exclude-libs,ALL)
 # Núcleo del loader: carga main, lo reloca contra libnnsdk/bionic/stubs y lo arranca.
 add_library(loader_core OBJECT
   src/loader/run.cpp
+  src/loader/logros.cpp
   src/loader/nso.cpp
   src/loader/imports.cpp
   src/loader/crash.cpp

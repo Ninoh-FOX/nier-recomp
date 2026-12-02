@@ -23,6 +23,7 @@
 #include <map>
 #include <string>
 
+#include "loader/imports.h"
 #include "loader/run.h"
 #include "nnsdk/host.h"
 #include "nnsdk/rutas.h"
@@ -423,6 +424,7 @@ void start_vibrator(android_app* app) {
 // El último toque que se posó en el borde derecho de la pantalla (su hora de Android, en ns; 0 si no hay): la tecla BACK que
 // llega poco después es el gesto de "atrás" del sistema hecho desde ese borde.
 int64_t g_edge_touch_ns = 0;
+bool g_back_reset = false;  // un Atrás lo usó la pantalla de logros: el doble Atrás empieza de cero
 constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
 constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
 
@@ -436,6 +438,27 @@ bool may_close() {
     return yes;
 }
 
+// La pantalla de logros solo puede abrirse en primer plano y con ventana. Al dejar de poder, se da por cerrada (puede que
+// no se presente otro frame) y el mando vuelve al juego cuando se suelte todo (nnsdk/hid.cpp). En cada cambio sube
+// hud_cancel: el HUD olvida el toque y el botón de antes.
+void allow_achievements_screen(bool allowed) {
+    std::lock_guard lock(g_input.hud_mutex);
+    if (g_input.hud_allowed == allowed) return;
+    g_input.hud_allowed = allowed;
+    uint32_t modal = kHudModal;
+    if (!allowed) g_input.hud_captures.compare_exchange_strong(modal, kHudReleasing, std::memory_order_acq_rel);
+    g_input.hud_cancel.fetch_add(1, std::memory_order_release);
+    // Un sonido de la pantalla de logros aún sin tomar ya no vale (además, nnsdk_logros_sonido compara la generación).
+    using TakeSound = int (*)();
+    if (auto take = reinterpret_cast<TakeSound>(nnsdk_symbol("nnsdk_logros_sonido"))) take();
+}
+
+// Lo conseguido justo antes de cerrar llega al disco (nnsdk/logros.h; como mucho 1,5 s: Android no espera mucho más).
+void flush_achievements() {
+    using Flush = bool (*)(int);
+    if (auto flush = reinterpret_cast<Flush>(nnsdk_symbol("nnsdk_logros_flush"))) flush(1500);
+}
+
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
@@ -444,6 +467,21 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         // reconoce porque llega poco después de un toque que se posó en ese borde; el BACK de un botón físico o del borde
         // izquierdo sigue siendo "-".
         if (AKeyEvent_getKeyCode(event) == AKEYCODE_BACK) {
+            // Con la pantalla de logros del HUD abierta, Atrás (botón o gesto de cualquier borde) la cierra
+            // (nvn/hud_logros.cpp) y no cuenta para cerrar la app; su UP se traga aunque la pantalla ya se haya cerrado.
+            static bool modal_up = false;
+            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN &&
+                g_input.hud_captures.load(std::memory_order_acquire) == kHudModal) {
+                if (AKeyEvent_getRepeatCount(event) == 0) g_input.hud_back.fetch_add(1, std::memory_order_release);
+                modal_up = true;
+                g_back_reset = true;
+                g_edge_touch_ns = 0;
+                return 1;
+            }
+            if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP && modal_up) {
+                modal_up = false;
+                return 1;
+            }
             static bool swallow_up = false;
             const int64_t since = AKeyEvent_getEventTime(event) - g_edge_touch_ns;
             if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN && g_edge_touch_ns && since >= 0 && since < kEdgeGestureNs) {
@@ -463,6 +501,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
             // <datos>/atras_es_menos: como antes, hace de "-".
             if (access((g_data + "/atras_es_menos").c_str(), F_OK) != 0) {
                 static int64_t last = 0;
+                if (g_back_reset) g_back_reset = false, last = 0;  // la pantalla de logros se tragó un Atrás: se empieza de nuevo
                 if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN && AKeyEvent_getRepeatCount(event) == 0) {
                     const int64_t now = AKeyEvent_getEventTime(event);
                     if (last && now - last < 2'000'000'000) {
@@ -567,6 +606,7 @@ void* game_main(void*) {
 }
 
 void on_cmd(android_app* app, int32_t cmd) {
+    if (cmd == APP_CMD_PAUSE || cmd == APP_CMD_STOP || cmd == APP_CMD_TERM_WINDOW) allow_achievements_screen(false);
     if (cmd == APP_CMD_PAUSE || cmd == APP_CMD_STOP) {
         g_window_state.background = true;
         g_key_buttons = g_axis_buttons = 0;  // si no, lo que estuviera pulsado se queda pulsado al volver
@@ -597,6 +637,8 @@ void on_cmd(android_app* app, int32_t cmd) {
         const uint32_t serial = ++g_window_state.serial;
         for (int k = 0; k < 150 && g_window_state.done.load() != serial && !g_window_state.gpu_stopped; k++) usleep(10'000);
     }
+    if (cmd == APP_CMD_RESUME || cmd == APP_CMD_INIT_WINDOW)
+        allow_achievements_screen(!g_window_state.background.load() && g_window_state.window.load() != nullptr);
 }
 
 // Atiende a Android hasta que cierra la actividad.
@@ -617,6 +659,7 @@ void pump(android_app* app) {
     // partida a medias: si la hay, este hilo termina (Android no espera) y otro sale cuando el juego haga su Commit.
     close_vibration();
     if (may_close()) {
+        flush_achievements();
         fflush(nullptr);
         _exit(0);
     }
@@ -625,6 +668,7 @@ void pump(android_app* app) {
     pthread_t thread{};
     const int rc = pthread_create(&thread, nullptr, [](void*) -> void* {
         while (!may_close()) usleep(20'000);
+        flush_achievements();
         fflush(nullptr);
         _exit(0);
     }, nullptr);

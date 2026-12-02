@@ -16,6 +16,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [libadrenotools](https://github.com/bylaws/libadrenotools) `8fae8ce` | Loads that driver | BSD-2-Clause (`licenses/libadrenotools.txt`) |
 | [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) `aa39758` | Used by libadrenotools | BSD-2-Clause (`licenses/liblinkernsbypass.txt`) |
 | [Opus](https://github.com/xiph/opus) 1.6.1 | Audio decoder | BSD-3-Clause (`licenses/opus.txt`) |
+| [astc-encoder](https://github.com/ARM-software/astc-encoder) 5.7.1 | ASTC decoder for the achievement icons (decompression only) | Apache-2.0 (`licenses/astc-encoder.txt`) |
 | [disco-recomp](https://github.com/IamWilmar/disco-recomp) | Basis of the Opus decoder glue in `runtime/src/nnsdk/codec.cpp` | GPL-3.0-or-later |
 | [catherine-recomp](https://github.com/IamWilmar/catherine-recomp) | Basis of the rumble thread in `runtime/src/loader/android_main.cpp` and `runtime/src/nnsdk/hid.cpp` | GPL-3.0-or-later |
 | Eden commit `f8f85c78b0` (#4635) | Basis of `tools/patches/eden-fold-quad-derivative.patch` | GPL-3.0-or-later |

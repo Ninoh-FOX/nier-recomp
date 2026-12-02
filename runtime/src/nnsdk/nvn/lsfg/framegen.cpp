@@ -544,7 +544,7 @@ bool FrameGen::record_blit(Slot& s, const Window& w, uint32_t image) {
         vkCmdBlitImage(s.blit, out.image, VK_IMAGE_LAYOUT_GENERAL, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
                        &region, VK_FILTER_LINEAR);
     }
-    hud::record(s.blit, w.images[image], w.extent, w.format);  // el HUD también en los generados
+    hud::record(s.blit, w.images[image], w.extent, w.format, s.done);  // el HUD también en los generados
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = 0;
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;

@@ -378,7 +378,7 @@ void nvn::present(Window& w, int index) {
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
-    hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
+    hud::record(slot.cmd, w.images[image], w.extent, w.format, slot.done);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     if (const VkResult end = vkEndCommandBuffer(slot.cmd); end != VK_SUCCESS) nvn::gpu_fatal(end, "vkEndCommandBuffer (presentador)");
 

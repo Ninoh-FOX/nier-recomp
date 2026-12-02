@@ -23,9 +23,13 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - Render-finished semaphore per swapchain image, safer resource destruction and swapchain creation.
 > - Rumble, on the device's motor (game option, or the `sin_vibracion` file).
 > - Pausing with HOME really pauses; pressing Back twice closes the game.
+> - **Local achievements:** the game still carries the 47 achievements of its other editions, and its own unlock calls
+>   are now recorded on the device, with a card that slides in (icon and title) when you earn one. See *Achievements*.
 >
-> **Measured** (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no `registro`): 29.9-30.1 fps on average in ten
-> runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang in those ten runs.
+> **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
+> `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
+> in those ten runs. With achievements, only short samples were taken (30.0 fps, LSFG off): not enough to say whether
+> the pacing changed.
 >
 > **Known limits**
 > - Some unevenness of frame pacing, as measured above.
@@ -38,6 +42,10 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >     - one recovered GPU hang was seen with LSFG on (cause not identified). If you want clean text or the most
 >       stability, leave it off.
 > - If recreating the swapchain fails when coming back from the background, the screen can stay black.
+> - Achievements: only those earned from this version on are recorded; nothing is imported from older saves. If an old
+>   save already has a progress counter at its target, the achievement may be recorded when the game counts another
+>   valid action and asks for the unlock again. The game files have no descriptions, only titles; one list for the
+>   whole install, shared by every save slot.
 > - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
 >   option or `sin_vibracion`) has not been verified on the device.
 > - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
@@ -117,6 +125,14 @@ may stutter while its shaders are translated and compiled; they are cached for t
   and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered) and *Change
   folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
   or a few seconds without touching it hide it again.
+- **Achievements.** With the pause menu open, an **ACHIEVEMENTS** button appears under the *SYSTEM* tab (touch only, so
+  it does not get in the way of the controls). It opens the list of the 47 achievements, with the game's own icons and
+  titles in the language chosen in the game's settings and the date of the ones you have; locked ones show `????` (tap
+  one to see its title, which may spoil the story). It looks like the game's own menus: move the highlighted row with the
+  D-pad or by tapping it, press A (or tap the highlighted row) to show a locked title, scroll with your finger; B, Back or
+  the on-screen *BACK* button close it, and the game does not see those presses. It plays the game's own menu sounds
+  (cursor, confirm, cancel). Earned achievements are kept in `logros.bin` in the
+  game folder (back it up together with your saves).
 - **Save report** (settings panel): writes a folder `reports/<date>/` into the game folder with the log, a screenshot of
   the moment you opened the panel, the frame times of the last seconds and basic device information (model, Android
   version, memory). Nothing is sent anywhere. To report a problem, open an
@@ -193,7 +209,12 @@ components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY
 
 **Esto es un fork** de IamWilmar/nier-recomp v1.5.0 para la Retroid Pocket 5: luces, sombras y tono corregidos, efectos
 de sonido Opus, balas rellenas, vibración, driver Turnip propio (~30 fps de media en la fábrica, en Fácil, con un 0,7-14,8 % de
-fotogramas de más de 40 ms), HOME pausa de verdad y Atrás dos veces cierra. La firma es distinta de la del original: hay
+fotogramas de más de 40 ms), HOME pausa de verdad y Atrás dos veces cierra. **Logros locales:** el juego conserva los 47
+logros de sus otras versiones y ahora se registran en el aparato, con un aviso que baja con su icono y su título; con el
+menú de pausa abierto, el botón táctil **LOGROS** bajo la pestaña *SISTEMA* abre la lista, con el aspecto y los sonidos
+de los menús del juego (títulos en el idioma elegido en los ajustes del juego; la cruceta o un toque eligen la fila, A
+enseña el título de uno bloqueado; B, Atrás o *ATRÁS* la cierran). Se guardan en `logros.bin` en la carpeta del juego; solo cuentan los
+conseguidos desde esta versión y el juego no trae descripciones, solo títulos. La firma es distinta de la del original: hay
 que desinstalar antes de cambiar de una APK a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los
 límites conocidos están en la nota del principio.
 

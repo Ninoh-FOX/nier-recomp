@@ -34,6 +34,8 @@ if [ ! -d "$TP/adrenotools" ]; then
   git -C "$TP/adrenotools" submodule update -q --init
 fi
 clone sirit https://github.com/eden-emulator/sirit.git v1.0.5
+# ARM's astc-encoder (Apache-2.0), decompression only: the achievement icons of the game are ASTC 6x6.
+clone astc-encoder https://github.com/ARM-software/astc-encoder.git 5.7.1
 clone SPIRV-Headers https://github.com/KhronosGroup/SPIRV-Headers.git vulkan-sdk-1.4.341.0
 # sirit expects SPIRV-Headers as a submodule in externals/.
 rmdir "$TP/sirit/externals/SPIRV-Headers" 2> /dev/null || true

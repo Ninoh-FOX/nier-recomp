@@ -1,6 +1,7 @@
 // HUD de rendimiento (ver hud.h). Todo en el hilo que presenta: sin locks.
 
 #include "nnsdk/nvn/hud.h"
+#include "nnsdk/nvn/hud_logros.h"
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -422,20 +423,26 @@ public:
         generated_.push_back(last_real_);
         trim(generated_, last_real_);
     }
-    void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
+    void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format, VkFence done) {
         // El contador se apaga con <datos>/sin_fps (en vivo, como siempre) o desde el panel, que pone y quita ese mismo
         // fichero: lo elegido vale también para la próxima vez que se abra el juego.
         if (const bool file = NVN_FLAG("sin_fps"); !flag_seen_ || file != flag_) flag_seen_ = true, flag_ = hidden_ = file;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
         gestures(extent, now);
+        const bool rgba = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB;
+        const bool bgr = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
+        // La captura del reporte, con el frame limpio (antes que los logros: hud_logros pone su barrera detrás de ella).
+        if (!failed_ && (rgba || bgr) && capture_wanted_) capture_wanted_ = false, record_capture(cmd, image, extent, bgr);
+        // Los logros (botón del menú de pausa, su pantalla y los avisos), debajo de todo lo demás del HUD. Aunque el HUD
+        // haya fallado: la pantalla de logros tiene que poder cerrarse y devolver el mando.
+        hud_logros::record(cmd, image, extent, rgba || bgr ? (bgr ? 1 : 0) : -1, now, panel_open_, done);
         if (failed_) return;
         if (const uint32_t s = published_serial_.load(std::memory_order_acquire); s != published_seen_)
             published_seen_ = s, panel_dirty_ = true;
         if (published_app()) published_frame(now);
         const bool bgra = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
         if (!bgra && format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB) return;
-        if (capture_wanted_) capture_wanted_ = false, record_capture(cmd, image, extent, bgra);  // antes de dibujar nada encima
         if (!hidden_ && extent.width >= kX + kW && extent.height >= kY + kH && (!buffers_.empty() || create(buffers_, kW, kH))) {
             Buffer& b = buffers_[next_];
             next_ = (next_ + 1) % kRing;
@@ -525,7 +532,9 @@ private:
         if (NnsdkInput* in = nnsdk::host().input) {
             const uint64_t gesture = in->hud_gesture.load(std::memory_order_acquire);
             if (!gesture_seen_) gesture_seen_ = true, gesture_ = gesture;  // lo de antes de empezar no cuenta
-            if (gesture != gesture_) {
+            if (gesture != gesture_ && hud_logros::modal()) {
+                gesture_ = gesture;  // con la pantalla de logros abierta el panel no sale
+            } else if (gesture != gesture_) {
                 gesture_ = gesture;
                 // Si ese mismo toque ya lo abrió deslizando (el sistema tardó en quedárselo), no lo cierra.
                 if (!(panel_open_ && opened_by_ == static_cast<uint32_t>(gesture >> 32))) set_panel(!panel_open_, now);
@@ -534,6 +543,12 @@ private:
         Touch t;
         if (!read_touch(&t)) return;
         if (!touch_seen_) touch_seen_ = true, touch_handled_ = t.serial;
+        // Los logros primero (su botón con el menú de pausa; con su pantalla abierta, todos los toques).
+        if (t.serial != touch_handled_ && !panel_open_ && t.state != 2 &&
+            hud_logros::touch(t.serial, t.state, t.sx, t.sy, t.x, t.y, extent)) {
+            if (t.state != 1) touch_handled_ = t.serial;
+            return;
+        }
         if (t.serial != touch_handled_) {
             const int dx = t.x - t.sx, dy = t.y - t.sy;
             const bool ended = t.state != 1;
@@ -1114,8 +1129,8 @@ Hud g_hud;
 void real_frame(int64_t now_ns) { g_hud.real_frame(now_ns); }
 void generated_frame() { g_hud.generated_frame(); }
 void swapchain_usage(uint32_t usage) { g_hud.set_swapchain_usage(usage); }
-void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
-    g_hud.record(cmd, image, extent, format);
+void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format, VkFence done) {
+    g_hud.record(cmd, image, extent, format, done);
 }
 
 }  // namespace nvn::hud

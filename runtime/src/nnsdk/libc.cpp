@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "nnsdk/logros.h"
 #include "nnsdk/runtime.h"
 
 namespace {
@@ -22,6 +23,7 @@ void on_thread_start() {
 extern "C" void nnsdk_attach(const NnsdkHost* host) {
     g_host = *host;
     nnsdk::publish_save_gate();
+    logros::start(host->main_base);
 }
 
 // El crt0 de cada módulo la llama desde DT_INIT con sus tablas; si no devuelve 1, el

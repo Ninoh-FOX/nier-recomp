@@ -42,6 +42,20 @@ void fill_state(NpadState* out, uint32_t id) {
     out->sampling_number = ++g_sampling;
     NnsdkInput* in = nnsdk::host().input;
     if (id != kNpadHandheld || !in) return;
+    // La pantalla de logros del HUD tiene el mando: el juego lo ve conectado y en reposo. Al cerrarla, sigue así hasta que
+    // no quede nada pulsado; entonces se descarta lo retenido (no le llega tarde al juego) y se le devuelve.
+    if (uint32_t capture = in->hud_captures.load(std::memory_order_acquire); capture != kHudFree) {
+        if (capture == kHudReleasing) {
+            bool idle = in->buttons.load() == 0;
+            for (const auto& s : in->sticks) idle = idle && s.load() < 9000 && s.load() > -9000;
+            if (idle) {
+                in->latched.store(0);
+                in->hud_captures.compare_exchange_strong(capture, kHudFree, std::memory_order_acq_rel);
+            }
+        }
+        out->attributes = kHandheldAttributes;
+        return;
+    }
     uint64_t buttons = in->buttons.load();
     if (uint64_t latched = in->latched.load()) {
         timespec ts;
