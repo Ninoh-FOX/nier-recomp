@@ -47,6 +47,11 @@ nvn::TextureLayout layout_of(const TextureDesc& d) {
 nvn::Objects<nvn::Texture> nvn::g_textures;
 std::atomic<uint64_t> nvn::g_texture_gpu_bytes{0}, nvn::g_texture_gpu_images{0};
 
+std::mutex& nvn::texels_mutex() {
+    static std::mutex m;
+    return m;
+}
+
 uint64_t nvn::next_texture_serial() {
     static std::atomic<uint64_t> serial{1};
     return serial++;
@@ -100,9 +105,16 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
     // Reinicializar sin Finalize: el mismo objeto (los comandos grabados y los pools de texturas guardan su
     // dirección), sin la imagen anterior.
     std::unique_lock<std::recursive_mutex> lock(nvn::executor_mutex(), std::defer_lock);
+    // También en el alta: WriteTexels la busca con este candado y no la ve a medio rellenar.
+    std::unique_lock<std::mutex> texels(nvn::texels_mutex());
     nvn::Texture* existing = nvn::g_textures.get(texture);
+    if (existing) {  // el ejecutor puede estar leyendo este objeto: se vuelve a buscar con los dos, en su orden
+        texels.unlock();
+        lock.lock();
+        texels.lock();
+        existing = nvn::g_textures.get(texture);
+    }
     if (existing) {
-        lock.lock();  // el ejecutor puede estar leyendo este objeto
         nvn::release_texture_gpu(*existing);
         *existing = nvn::Texture{};
     }
@@ -113,7 +125,14 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         NVN_LOG("textura con formato 0x%x sin mapear: %dx%dx%d target %d niveles %d flags 0x%x\n", b->format, b->width,
                 b->height, b->depth, b->target, b->levels, b->flags);
     t.layout = layout_of(*b);
-    if (nvn::MemoryPool* pool = nvn::g_memory_pools.get(b->pool)) t.storage = pool->storage + b->offset;
+    if (nvn::MemoryPool* pool = nvn::g_memory_pools.get(b->pool)) {
+        if (pool->storage && b->offset >= 0 && static_cast<size_t>(b->offset) <= pool->size) {
+            t.storage = pool->storage + b->offset;
+            t.storage_size = pool->size - b->offset;
+        } else {
+            NVN_LOG("textura fuera de su pool: +0x%llx de 0x%zx\n", static_cast<unsigned long long>(b->offset), pool->size);
+        }
+    }
     if ((b->width == 1600 && b->height == 904) || (b->width == 800 && b->height == 452))  // DEPURACIÓN: vídeo
         NVN_LOG("textura de vídeo %p: %dx%d formato 0x%x flags 0x%x stride %d pool %p +0x%llx -> %p\n", texture, b->width,
                 b->height, b->format, b->flags, b->stride, b->pool, static_cast<unsigned long long>(b->offset),
@@ -124,6 +143,7 @@ void nvnTextureFinalize(void* texture) {
     // La imagen se libera, pero el objeto queda vivo (sin imagen: se muestrea la de relleno) por si algún pool
     // de texturas o lista de comandos aún lo nombra.
     std::lock_guard executor_lock(nvn::executor_mutex());
+    std::lock_guard texels(nvn::texels_mutex());
     if (std::unique_ptr<nvn::Texture> t = nvn::g_textures.take(texture)) {
         nvn::release_texture_gpu(*t);
         t->serial = nvn::next_texture_serial();
@@ -134,6 +154,71 @@ void nvnTextureFinalize(void* texture) {
         std::lock_guard lock(m);
         finalized.push_back(std::move(t));
     }
+}
+
+// Escritura desde la CPU: los texels lineales del juego pasan a la disposición de la textura, en su memoria, y el ejecutor la
+// resube al usarla. NieR escribe así la luz de las sondas de Enlighten (array de cubos de 16x16, cara a cara, y sus mips).
+// row_stride/image_stride en bytes; 0 = compacto. En arrays y cubos, z y depth de la región son capas, desde la de la vista.
+void nvnTextureWriteTexelsStrided(const void* texture, const TextureViewDesc* view, const nvn::CopyRegion* region, const void* data,
+                                  ptrdiff_t row_stride, ptrdiff_t image_stride) {
+    std::lock_guard lock(nvn::texels_mutex());
+    nvn::Texture* t = nvn::g_textures.get(texture);
+    auto reject = [&](const char* why) {
+        static int logged = 0;
+        if (logged++ < 20)
+            NVN_LOG("WriteTexels: %s (%dx%dx%d target %d formato 0x%x; región %d,%d,%d %dx%dx%d)\n", why, t ? t->desc.width : 0, t ? t->desc.height : 0,
+                    t ? t->desc.depth : 0, t ? t->desc.target : 0, t ? t->desc.format : 0, region ? region->x : 0, region ? region->y : 0,
+                    region ? region->z : 0, region ? region->width : 0, region ? region->height : 0, region ? region->depth : 0);
+    };
+    if (!t || !t->storage || !region || !data) return reject("sin textura, memoria, región o datos");
+    if (t->storage_size < t->layout.total_size()) return reject("no cabe en su pool");
+    if (view && (view->flags & nvn::kViewFormat) && view->format != t->desc.format) return reject("vista con otro formato, sin soporte");
+    const nvn::TextureLayout& L = t->layout;
+    const bool is_3d = t->desc.target == nvn::kTarget3D;
+    const int level = view && (view->flags & nvn::kViewLevels) ? view->base_level : 0;
+    const int layer0 = view && (view->flags & nvn::kViewLayers) ? view->base_layer : 0;
+    if (level < 0 || static_cast<size_t>(level) >= L.levels.size() || t->desc.samples > 1 || (L.linear && (is_3d || L.layers > 1)))
+        return reject("nivel, muestras o lineal 3D/array sin soporte");
+    const nvn::LevelLayout& lv = L.levels[level];
+    const int64_t bw = L.block_w, bh = L.block_h, bpb = L.bytes_per_block;
+    const int depth = std::max(region->depth, 1);
+    // Dentro del nivel y alineada a bloques (el último puede ir incompleto); lo demás es una llamada no válida.
+    const int64_t x1 = int64_t{region->x} + region->width, y1 = int64_t{region->y} + region->height;
+    if (region->x < 0 || region->y < 0 || region->z < 0 || region->width <= 0 || region->height <= 0 || region->x % bw || region->y % bh ||
+        x1 > lv.width || y1 > lv.height || (x1 % bw && x1 != lv.width) || (y1 % bh && y1 != lv.height) || layer0 < 0)
+        return reject("región fuera del nivel");
+    const int64_t first = is_3d ? region->z : int64_t{layer0} + region->z, count = is_3d ? lv.depth : L.layers;
+    if (first + depth > count || (!is_3d && view && (view->flags & nvn::kViewLayers) && view->layers > 0 && int64_t{region->z} + depth > view->layers))
+        return reject("capas fuera de la textura o de la vista");
+    const uint32_t row_bytes = static_cast<uint32_t>((region->width + bw - 1) / bw * bpb);
+    const uint32_t rows = static_cast<uint32_t>((region->height + bh - 1) / bh);
+    const uint32_t x = static_cast<uint32_t>(region->x / bw * bpb), y = static_cast<uint32_t>(region->y / bh);
+    const ptrdiff_t pitch = row_stride ? row_stride : row_bytes, image = image_stride ? image_stride : pitch * rows;
+    if (pitch < static_cast<ptrdiff_t>(row_bytes) || pitch > (ptrdiff_t{1} << 30) || image < 0 || image > (ptrdiff_t{1} << 40) ||
+        (L.linear && x + size_t{row_bytes} > L.stride))
+        return reject("strides");
+    for (int k = 0; k < depth; k++) {
+        const uint8_t* src = static_cast<const uint8_t*>(data) + k * image;
+        const uint32_t z = static_cast<uint32_t>(first + k);
+        if (L.linear) {
+            for (uint32_t r = 0; r < rows; r++) memcpy(t->storage + lv.offset + size_t{y + r} * L.stride + x, src + r * pitch, row_bytes);
+        } else {
+            uint8_t* dst = t->storage + (is_3d ? 0 : z * L.layer_size) + lv.offset;
+            nvn::swizzle_rows(lv, static_cast<uint32_t>(bpb), dst, is_3d ? z : 0, y, rows, x, row_bytes, src, pitch);
+        }
+    }
+    t->texel_dirty.resize(size_t{L.layers} * L.levels.size());
+    for (int k = 0; k < (is_3d ? 1 : depth); k++) {
+        nvn::Texture::DirtyRect& d = t->texel_dirty[(is_3d ? 0 : first + k) * L.levels.size() + level];
+        const uint16_t x0 = static_cast<uint16_t>(region->x / bw), y0 = static_cast<uint16_t>(y);
+        const uint16_t xe = static_cast<uint16_t>(x0 + row_bytes / bpb), ye = static_cast<uint16_t>(y0 + rows);
+        d = d.x1 ? nvn::Texture::DirtyRect{std::min(d.x0, x0), std::min(d.y0, y0), std::max(d.x1, xe), std::max(d.y1, ye)}
+                 : nvn::Texture::DirtyRect{x0, y0, xe, ye};
+    }
+    t->texel_writes++;
+}
+void nvnTextureWriteTexels(const void* texture, const TextureViewDesc* view, const nvn::CopyRegion* region, const void* data) {
+    nvnTextureWriteTexelsStrided(texture, view, region, data, 0, 0);
 }
 
 #define TEXTURE_GETTER(name, field)                          \
@@ -288,6 +373,8 @@ void nvnSamplerFinalize(void* sampler) {
 
 }  // extern "C"
 
+NVN_PROC(nvnTextureWriteTexels);
+NVN_PROC(nvnTextureWriteTexelsStrided);
 NVN_PROC(nvnTextureBuilderSetDefaults);
 NVN_PROC(nvnTextureBuilderSetDevice);
 NVN_PROC(nvnTextureBuilderSetFlags);

@@ -39,16 +39,17 @@ constexpr int kTarget1D = 0, kTarget2D = 1, kTarget3D = 2, kTarget1DArray = 3, k
               kTarget2DMultisample = 5, kTarget2DMultisampleArray = 6, kTargetRectangle = 7, kTargetCube = 8,
               kTargetCubeArray = 9, kTargetBuffer = 10;
 
-// NVNtextureView: vive dentro del struct del juego (≤ 40 bytes). flags dice qué campos valen.
+// NVNtextureView: vive dentro del struct del juego, que reserva 16 bytes en la pila (main+0x5c786c: detrás va el NVNcopyRegion;
+// con 28 se pisaba). flags dice qué campos valen.
 struct TextureViewDesc {
-    uint16_t flags;
-    uint8_t depth_stencil_mode, pad;
-    int16_t base_level, levels;
-    int32_t base_layer, layers;
-    int32_t format, target;
+    uint8_t flags, depth_stencil_mode;
+    int8_t base_level, levels;
+    int16_t base_layer, layers;
+    uint16_t format;
+    uint8_t target, pad;
     uint8_t swizzle[4];
 };
-static_assert(sizeof(TextureViewDesc) <= 40);
+static_assert(sizeof(TextureViewDesc) == 16);
 constexpr uint16_t kViewLevels = 1, kViewLayers = 2, kViewFormat = 4, kViewTarget = 8, kViewDepthStencil = 16,
                    kViewSwizzle = 32;
 
@@ -59,6 +60,7 @@ struct Texture {
     TextureDesc desc{};
     TextureLayout layout;
     uint8_t* storage = nullptr;  // memoria del juego donde están sus texels (si los sube la CPU)
+    size_t storage_size = 0;     // lo que queda de su pool desde ahí
     // Vulkan, creado cuando hace falta:
     VkImage image = VK_NULL_HANDLE;
     GpuAllocation memory;  // dentro de un bloque compartido o propia (gpu_memory.h)
@@ -71,7 +73,15 @@ struct Texture {
     uint64_t retry_frame = 0;  // sin memoria al crearla: no se reintenta antes de este frame
     bool gpu_written = false;  // ha sido render target o destino de una copia: no se sube de la CPU
     bool uploaded = false;
+    // nvnTextureWriteTexels: cuántas escrituras lleva y cuántas había al subirla (si difieren, se resube). Con texels_mutex().
+    uint64_t texel_writes = 0, texel_uploaded = 0;
+    struct DirtyRect {  // en bloques, fin exclusivo; vacío si x1 == 0
+        uint16_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+    };
+    std::vector<DirtyRect> texel_dirty;  // [capa * niveles + nivel]: escrito y sin subir
+    uint32_t texel_next = 0;           // por dónde sigue la subida por partes (todas acaban llegando)
     uint64_t content_hash = 0;   // de su memoria al subirla: si cambia, el juego la ha reescrito
+    std::vector<uint8_t> sample_ref;  // texturas con rectángulos: bytes muestreados (los de content_hash) tal como se subieron
     uint64_t checked_frame = ~uint64_t{0};
     float clear_color[4] = {};  // último ClearColor (para presentar antes de tener render real)
     bool cleared = false;
@@ -80,6 +90,9 @@ struct Texture {
     uint64_t view_memo_serial = 0;
     TextureViewDesc view_memo_desc{};
 };
+
+// Protege los texels que escribe nvnTextureWriteTexels mientras el ejecutor los copia. Orden: executor_mutex() y después este.
+std::mutex& texels_mutex();
 
 // Libera la imagen de Vulkan de una textura (texture.cpp); el objeto sigue siendo válido.
 void release_texture_gpu(Texture& t);

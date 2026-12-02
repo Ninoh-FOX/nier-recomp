@@ -35,4 +35,18 @@ TextureLayout compute_layout(uint32_t width, uint32_t height, uint32_t depth, ui
 // Copia un nivel de una capa de block-linear (src) a lineal compacto (dst, filas de width_blocks).
 void deswizzle_level(const LevelLayout& level, uint32_t bytes_per_block, const uint8_t* src, uint8_t* dst);
 
+
+// Una región 2D de un nivel (primera capa en z), en bloques y bytes: dst compacto, filas de row_bytes.
+void deswizzle_rect(const LevelLayout& level, uint32_t bytes_per_block, const uint8_t* src, uint32_t y0, uint32_t rows, uint32_t x0,
+                    uint32_t row_bytes, uint8_t* dst);
+
+// Inverso de la disposición para un byte de un nivel 2D block-linear (block_depth 1), con off desde el inicio del nivel: x en bytes
+// e y en filas de bloques. Los 16 bytes alineados que empiezan en off son contiguos en x. false si cae en el relleno del nivel.
+bool locate_byte(const LevelLayout& level, uint32_t bytes_per_block, size_t off, uint32_t* x, uint32_t* y);
+
+// Lo inverso para una región: copia `rows` filas de `row_bytes` bytes (pitch entre filas; src apunta a la primera) al plano z de
+// un nivel block-linear, desde la fila de bloques y0 y el byte x0. No comprueba límites: los recorta quien llama.
+void swizzle_rows(const LevelLayout& level, uint32_t bytes_per_block, uint8_t* dst, uint32_t z, uint32_t y0, uint32_t rows,
+                  uint32_t x0, uint32_t row_bytes, const uint8_t* src, ptrdiff_t pitch);
+
 }  // namespace nvn

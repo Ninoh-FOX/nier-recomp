@@ -159,6 +159,23 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
 // Huella de la memoria de una textura: entera si es pequeña; si no, 64 bytes de cada página de 4 KB
 // (los frames de vídeo cambian enteros; las texturas estáticas no cambian).
 // Cuatro cadenas independientes, como range_hash: los mismos bytes, sin esperar cada multiplicación.
+// Los tramos que muestrea content_hash (y que guarda sample_ref, en este orden): todo si es pequeña; si no, 64 bytes cada 4 KB y
+// los 64 finales (aunque solapen el anterior).
+template <typename F>
+void for_each_sample(size_t size, F&& f) {
+    if (size <= 64 * 1024) {
+        f(size_t{0}, size);
+        return;
+    }
+    for (size_t off = 0; off + 64 <= size; off += 4096) f(off, size_t{64});
+    f(size - 64, size_t{64});
+}
+size_t sample_bytes(size_t size) {
+    size_t n = 0;
+    for_each_sample(size, [&](size_t, size_t k) { n += k; });
+    return n;
+}
+
 uint64_t content_hash(const Texture& t) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
     const size_t size = t.layout.total_size();
@@ -182,17 +199,88 @@ uint64_t content_hash(const Texture& t) {
             v[0] = round(v[0], w);
         }
     };
-    if (size <= 64 * 1024) {
-        mix(p, size);
-    } else {
-        for (size_t off = 0; off + 64 <= size; off += 4096) mix(p + off, 64);
-        mix(p + size - 64, 64);
-    }
+    for_each_sample(size, [&](size_t off, size_t n) { mix(p + off, n); });
     uint64_t h = ((v[0] << 1) | (v[0] >> 63)) + ((v[1] << 7) | (v[1] >> 57)) + ((v[2] << 12) | (v[2] >> 52)) +
                  ((v[3] << 18) | (v[3] >> 46));
     h ^= h >> 33;
     h *= kP2;
     return h ^ (h >> 29);
+}
+
+// ¿Hay que resubirla? Con los texels quietos (nvnTextureWriteTexels).
+// Lightmaps de Enlighten (2DArray RGBA8/RGBA16F block-linear): se suben por rectángulos de lo escrito con WriteTexels. Su cambio
+// se detecta con sample_ref (lo subido), no con el hash: tras un rectángulo, el resto de la memoria no se ha transferido.
+bool rect_eligible(const Texture& t) {
+    const TextureLayout& L = t.layout;
+    if (L.linear || t.desc.target != kTarget2DArray || L.block_w != 1 || L.block_h != 1) return false;
+    if (t.vk_format != VK_FORMAT_R8G8B8A8_UNORM && t.vk_format != VK_FORMAT_R16G16B16A16_SFLOAT) return false;
+    return std::all_of(L.levels.begin(), L.levels.end(), [](const LevelLayout& lv) { return lv.block_depth <= 1; });
+}
+
+// Cada tramo de 16 bytes alineados de las muestras que acepta want(off, n, pos en sample_ref), con su posición en sample_ref y,
+// si cae dentro de un nivel, su capa/nivel/x (bytes)/y. Los 16 bytes son contiguos en x en la misma fila.
+template <typename W, typename F>
+void for_each_sample_segment(const Texture& t, W&& want, F&& f) {
+    const TextureLayout& L = t.layout;
+    size_t ref = 0;
+    for_each_sample(L.total_size(), [&](size_t off, size_t n) {
+        if (want(off, n, ref)) {
+            for (size_t k = 0; k < n;) {
+                const size_t o = off + k, len = std::min<size_t>(16 - o % 16, n - k);
+                const size_t layer = o / L.layer_size, within = o % L.layer_size;
+                int level = -1;
+                uint32_t x = 0, y = 0;
+                for (size_t i = 0; i < L.levels.size(); i++)
+                    if (within >= L.levels[i].offset && within < L.levels[i].offset + L.levels[i].size) {
+                        if (locate_byte(L.levels[i], L.bytes_per_block, within - L.levels[i].offset, &x, &y)) level = static_cast<int>(i);
+                        break;
+                    }
+                f(o, len, ref + k, layer, level, x, y);
+                k += len;
+            }
+        }
+        ref += n;
+    });
+}
+
+// Bytes [a, b) del tramo que caen en el rectángulo del recurso (capa, nivel); vacío si no hay o no coincide.
+std::pair<size_t, size_t> rect_part(const Texture& t, size_t o, size_t len, size_t layer, int level, uint32_t x, uint32_t y,
+                                    const std::vector<uint8_t>* only) {
+    if (level < 0) return {0, 0};
+    const size_t at = layer * t.layout.levels.size() + static_cast<size_t>(level);
+    if (at >= t.texel_dirty.size() || (only && !(*only)[at])) return {0, 0};
+    const Texture::DirtyRect& d = t.texel_dirty[at];
+    const uint32_t bpb = t.layout.bytes_per_block;
+    if (!d.x1 || y < d.y0 || y >= d.y1) return {0, 0};
+    const size_t r0 = size_t{d.x0} * bpb, r1 = size_t{d.x1} * bpb;
+    const size_t a = std::clamp<size_t>(r0, x, x + len) - x, b = std::clamp<size_t>(r1, x, x + len) - x;
+    (void)o;
+    return {a, b};
+}
+
+// ¿Cambió algún byte muestreado fuera de los rectángulos pendientes (todos, también los aplazados) respecto a lo subido?
+// Sin rectángulos, es la comparación de todas las muestras. Con texels_mutex.
+bool samples_changed_outside(const Texture& t) {
+    const uint8_t* p = t.storage;
+    const uint8_t* ref = t.sample_ref.data();
+    bool changed = false;
+    // Solo se ubican (block-linear → capa/nivel/x/y) las muestras que difieren de lo subido.
+    for_each_sample_segment(
+        t, [&](size_t off, size_t n, size_t r) { return !changed && memcmp(p + off, ref + r, n) != 0; },
+        [&](size_t o, size_t len, size_t r, size_t layer, int level, uint32_t x, uint32_t y) {
+            if (changed || memcmp(p + o, ref + r, len) == 0) return;
+            const auto [a, b] = rect_part(t, o, len, layer, level, x, y, nullptr);
+            for (size_t i = 0; i < len && !changed; i++)
+                if ((i < a || i >= b) && p[o + i] != ref[r + i]) changed = true;
+        });
+    return changed;
+}
+
+bool texels_changed(const Texture& t) {
+    std::lock_guard lock(texels_mutex());
+    if (rect_eligible(t) && t.sample_ref.size() == sample_bytes(t.layout.total_size()))
+        return t.texel_writes != t.texel_uploaded || samples_changed_outside(t);
+    return t.texel_writes != t.texel_uploaded || content_hash(t) != t.content_hash;
 }
 
 // Claves de las cachés (pipelines, vistas, layouts): 8 bytes por paso y mezcla final. Byte a byte, la
@@ -1881,21 +1969,70 @@ void Executor::upload(Texture& t) {
     if (t.gpu_written || !t.storage || !t.image) return;
     if (std::find(frame_uploads_.begin(), frame_uploads_.end(), &t) == frame_uploads_.end()) frame_uploads_.push_back(&t);
     if (!t.uploaded) prof_texture_bytes_ += t.layout.total_size();  // DEPURACIÓN: memoria de texturas subidas
-    t.uploaded = true;
-    t.content_hash = content_hash(t);
-    t.checked_frame = frame_;
+    // Los texels no cambian (nvnTextureWriteTexels) entre la huella, el contador y la copia al staging.
+    std::unique_lock texels(texels_mutex());
+    const uint64_t hash = content_hash(t);
     const TextureLayout& L = t.layout;
     const uint32_t bpb = L.bytes_per_block;
     // Cada nivel puede caer en un trozo de staging distinto: una copia por trozo. (Antes se cortaba al
     // cambiar de trozo y las mips restantes se quedaban sin subir: basura en lo lejano, según lo lleno
     // que estuviera el staging.)
     std::vector<std::pair<VkBuffer, VkBufferImageCopy>> regions;
+    // Ya subida y con escrituras de WriteTexels: solo lo escrito, y por frame como mucho kTexelBudget (Enlighten reescribe capas
+    // de 2 MB de sus lightmaps; enteros son 48 MB). Lo que no quepa queda marcado para el frame siguiente.
+    constexpr size_t kTexelBudget = 4 << 20;
+    bool partial = t.uploaded && t.texel_writes != t.texel_uploaded && !t.texel_dirty.empty() &&
+                   (t.desc.target == kTarget2DArray || t.desc.target == kTargetCubeArray);
+    // Rectángulos solo donde se ha visto quién escribe (los lightmaps de Enlighten); el resto, la capa y el nivel enteros.
+    // Si algo muestreado cambió fuera de los rectángulos pendientes (escritura directa a la memoria), entera.
+    const bool eligible = rect_eligible(t);
+    const bool have_ref = eligible && t.sample_ref.size() == sample_bytes(L.total_size());
+    if (partial && eligible && (!have_ref || samples_changed_outside(t))) partial = false;
+    const bool rects = partial && eligible;
+    bool skipped = false;  // algún nivel no cabe en el staging y no se transfiere
+    std::vector<size_t> taken;
+    std::vector<uint8_t> chosen(partial ? t.texel_dirty.size() : 0);
+    size_t budget = 0;
+    if (partial) {
+        const size_t n = t.texel_dirty.size();
+        for (size_t k = 0; k < n; k++) {
+            const size_t at = (t.texel_next + k) % n;
+            const Texture::DirtyRect& d = t.texel_dirty[at];
+            if (!d.x1) continue;
+            const LevelLayout& lv = L.levels[at % L.levels.size()];
+            const size_t size = rects ? size_t{bpb} * (d.x1 - d.x0) * (d.y1 - d.y0) : size_t{lv.width_blocks} * bpb * lv.height_blocks * lv.depth;
+            if (!taken.empty() && budget + size > kTexelBudget) break;
+            budget += size;
+            taken.push_back(at);
+            chosen[at] = 1;
+        }
+    }
+    const size_t level_count = L.levels.size();
+    auto wanted = [&](uint32_t layer, uint32_t level) {
+        return !partial || chosen[layer * level_count + level];
+    };
     for (uint32_t layer = 0; layer < std::min(L.layers, t.layers); layer++) {
         for (uint32_t level = 0; level < L.levels.size() && level < static_cast<uint32_t>(std::max(t.desc.levels, 1)); level++) {
+            if (!wanted(layer, level)) continue;
             const LevelLayout& lv = L.levels[level];
+            if (rects) {
+                const Texture::DirtyRect& d = t.texel_dirty[layer * level_count + level];
+                const uint32_t w = d.x1 - d.x0, h = d.y1 - d.y0;
+                Staging::Alloc a = staging_->alloc(VkDeviceSize{w} * h * bpb, 16);
+                if (!a.data) return;
+                deswizzle_rect(lv, bpb, t.storage + layer * L.layer_size + lv.offset, d.y0, h, uint32_t{d.x0} * bpb, w * bpb, a.data);
+                VkBufferImageCopy r{};
+                r.bufferOffset = a.offset;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1};
+                r.imageOffset = {d.x0, d.y0, 0};
+                r.imageExtent = {w, h, 1};
+                regions.emplace_back(a.buffer, r);
+                continue;
+            }
             const size_t linear_size = size_t{lv.width_blocks} * bpb * lv.height_blocks * lv.depth;
             if (linear_size > kStagingChunk) {
                 NVN_LOG("nivel de textura de %zu bytes: no cabe en el staging\n", linear_size);
+                skipped = true;
                 continue;
             }
             Staging::Alloc a = staging_->alloc(linear_size, 16);
@@ -1917,6 +2054,44 @@ void Executor::upload(Texture& t) {
             regions.emplace_back(a.buffer, r);
         }
     }
+    // Preparada entera (sin staging se sale antes y queda pendiente; un nivel que no cabe no cabría tampoco después).
+    t.uploaded = true;
+    t.content_hash = hash;
+    t.checked_frame = frame_;
+    if (eligible && !partial && skipped) {
+        // Un nivel no se transfirió: sin referencia (no sería lo subido) ni rectángulos; se detecta por el hash como el resto.
+        // Depende solo del layout, así que no se reintenta cada frame.
+        t.sample_ref.clear();
+        t.sample_ref.shrink_to_fit();
+    } else if (eligible && !partial) {  // subida entera: la referencia es toda la memoria ahora
+        t.sample_ref.resize(sample_bytes(L.total_size()));
+        size_t r = 0;
+        for_each_sample(L.total_size(), [&](size_t off, size_t n) {
+            memcpy(t.sample_ref.data() + r, t.storage + off, n);
+            r += n;
+        });
+    } else if (rects) {  // solo lo que va en estos rectángulos; los aplazados conservan su referencia
+        std::vector<uint8_t> layer_taken(L.layers);
+        for (size_t at : taken) layer_taken[at / level_count] = 1;
+        // Solo cambian las muestras distintas de la referencia en capas con algún rectángulo de esta subida.
+        for_each_sample_segment(
+            t,
+            [&](size_t off, size_t n, size_t r) {
+                return layer_taken[off / L.layer_size] && memcmp(t.storage + off, t.sample_ref.data() + r, n) != 0;
+            },
+            [&](size_t o, size_t len, size_t r, size_t layer, int level, uint32_t x, uint32_t y) {
+                const auto [a, b] = rect_part(t, o, len, layer, level, x, y, &chosen);
+                if (a < b) memcpy(t.sample_ref.data() + r + a, t.storage + o + a, b - a);
+            });
+    }
+    if (partial) {
+        for (size_t at : taken) t.texel_dirty[at] = {};
+        if (!taken.empty()) t.texel_next = static_cast<uint32_t>((taken.back() + 1) % t.texel_dirty.size());
+    } else {
+        std::fill(t.texel_dirty.begin(), t.texel_dirty.end(), Texture::DirtyRect{});
+    }
+    if (std::none_of(t.texel_dirty.begin(), t.texel_dirty.end(), [](const Texture::DirtyRect& d) { return d.x1 != 0; })) t.texel_uploaded = t.texel_writes;
+    texels.unlock();
     // Lo anterior que muestree la imagen (este envío u otro en vuelo) acaba antes de la copia. Siempre: `uploaded` a false
     // no quiere decir que no se haya usado (CopyBufferToTexture solo invalida el contenido).
     if (!regions.empty()) full_barrier();
@@ -3263,7 +3438,7 @@ void Executor::draw(const cmd::Draw& in) {
                 if (!dirty && b.tex->checked_frame != frame_) {
                     b.tex->checked_frame = frame_;
                     dirty = (opt_.reload_cubes && b.tex->desc.target == kTargetCube) ||  // DEPURACIÓN: diag_recargar_cubos
-                            content_hash(*b.tex) != b.tex->content_hash;
+                            texels_changed(*b.tex);
                 }
                 if (dirty) {
                     end_render_pass();
@@ -3981,7 +4156,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             bool dirty = !b.tex->uploaded;
             if (!dirty && b.tex->checked_frame != frame_) {
                 b.tex->checked_frame = frame_;
-                dirty = content_hash(*b.tex) != b.tex->content_hash;
+                dirty = texels_changed(*b.tex);
             }
             if (dirty) upload(*b.tex);
         }
