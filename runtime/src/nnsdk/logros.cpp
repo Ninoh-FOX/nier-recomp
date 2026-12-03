@@ -142,6 +142,15 @@ bool read_u32(uintptr_t addr, uint32_t* out) {
     return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == 4;
 }
 
+// El valor del juego -> el orden del port (el del menú: 0 japonés … 10 coreano). El juego numera sus idiomas como su
+// tabla de sufijos de ficheros (main+0x12768d8, índice valor - 1): 0 japonés (sin sufijo), 1 _us, 2 _gb, 3 _de, 4 _fr,
+// 5 _es, 6 _it, 7 _pt, 8 _fc, 9 _el, 10 _ru, 11 _nl, 12 _cn, 13 _tw, 14 _kr. Las variantes sin textos propios en la
+// RomFS de Switch: _fc con francés; _gb, _pt y _el con inglés. -1 si no es ninguno.
+int from_game_language(uint32_t value) {
+    static const int8_t kMap[] = {0, 1, 1, 4, 2, 5, 3, 1, 2, 1, 6, 7, 8, 9, 10};
+    return value < sizeof kMap ? kMap[value] : -1;
+}
+
 // Hilo que mira el menú de pausa y el idioma cada 100 ms.
 void* watcher(void*) {
     int last_language = -1;
@@ -149,8 +158,8 @@ void* watcher(void*) {
         uint32_t menu = 0, a = 0, b = 0;
         g_menu.store(read_u32(g_main + kMenuFlag, &menu) ? (menu == 1 ? 1 : 0) : -1, std::memory_order_release);
         // El idioma solo cuenta si las dos copias coinciden dos lecturas seguidas.
-        const int now = read_u32(g_main + kLanguageA, &a) && read_u32(g_main + kLanguageB, &b) && a == b && a <= 10
-                            ? static_cast<int>(a)
+        const int now = read_u32(g_main + kLanguageA, &a) && read_u32(g_main + kLanguageB, &b) && a == b
+                            ? from_game_language(a)
                             : -1;
         if (now >= 0 && now == last_language && g_language.load() != now) {
             g_language.store(now, std::memory_order_release);

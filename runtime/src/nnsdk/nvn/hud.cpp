@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cerrno>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -31,6 +32,7 @@
 
 #include "nnsdk/host.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/lsfg/dll.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/runtime.h"
 
@@ -52,6 +54,7 @@ constexpr uint32_t kRing = 12;             // buffers: más que presentaciones e
 constexpr int64_t kPanelSlideNs = 180'000'000;    // lo que tarda en salir o esconderse
 constexpr int64_t kPanelIdleNs = 8'000'000'000;   // sin tocarlo, se esconde solo
 constexpr int kPanelHeader = 150, kPanelRow = 132;  // alto de la cabecera y de cada fila, en píxeles
+constexpr int kPanelFooter = 90;                    // el pie ("toca fuera para cerrar") desde abajo
 
 // Fuente de 5x7: cada fila, 5 bits (el alto a la izquierda).
 struct Glyph {
@@ -137,11 +140,12 @@ bool published_app() {
     static const bool published = package_name().rfind("io.github.iamwilmar.", 0) == 0;
     return published;
 }
-// IamWilmar/<juego>-recomp, del paquete io.github.iamwilmar.<juego>port.
+// El repo de este fork, Ninoh-FOX/<juego>-recomp, del paquete io.github.iamwilmar.<juego>port (el paquete es el del
+// port original, para instalarse encima; los avisos y "Descargar" van a las releases del fork).
 std::string github_repo() {
     std::string name = package_name().substr(package_name().rfind('.') + 1);
     if (name.size() > 4 && name.compare(name.size() - 4, 4, "port") == 0) name.resize(name.size() - 4);
-    return "IamWilmar/" + name + "-recomp";
+    return "Ninoh-FOX/" + name + "-recomp";
 }
 std::string data_dir() {
     const char* d = getenv("NIER_DATA");
@@ -248,18 +252,19 @@ std::vector<uint8_t> png_rgb(const uint8_t* rgb, uint32_t width, uint32_t height
     return png;
 }
 
-// "1.4.0" > "1.3.2"? (con o sin la v delante)
+// "1.4.0" > "1.3.2"? ¿"1.5.0-rp5.6" > "1.5.0-rp5.5"? Cuentan todos los números en orden (1 5 0 5 6), con o sin la v
+// delante; lo que no es cifra solo los separa.
 bool newer_version(const std::string& latest, const std::string& current) {
     const auto parts = [](const std::string& v) {
         std::vector<long> out;
-        const char* p = v.c_str();
-        if (*p == 'v' || *p == 'V') p++;
-        while (*p) {
-            char* end = nullptr;
-            out.push_back(strtol(p, &end, 10));
-            if (end == p) break;
-            p = *end == '.' ? end + 1 : end;
-            if (*end != '.') break;
+        for (size_t k = 0; k < v.size();) {
+            if (v[k] < '0' || v[k] > '9') {
+                k++;
+                continue;
+            }
+            long n = 0;
+            for (; k < v.size() && v[k] >= '0' && v[k] <= '9'; k++) n = std::min(n * 10 + (v[k] - '0'), 1'000'000'000L);
+            out.push_back(n);
         }
         return out;
     };
@@ -484,19 +489,26 @@ private:
             if (marked != choose_folder_) choose_folder_ = marked, panel_dirty_ = true;
             const bool tv = has_tv() && access(data_file("modo_tv").c_str(), F_OK) == 0;
             if (tv != tv_) tv_ = tv, panel_dirty_ = true;
+            const bool dlc = access(data_file("sin_dlc").c_str(), F_OK) != 0;
+            if (dlc != dlc_) dlc_ = dlc, panel_dirty_ = true;
+            const bool dll = !nvn::lsfg::find_dll().empty();
+            const bool lsfg = lsfg_from_files();
+            if (dll != has_dll_ || lsfg != lsfg_) has_dll_ = dll, lsfg_ = lsfg, panel_dirty_ = true;
             // El frame de ahora, sin el panel encima, es el que va en "Guardar reporte" (mientras se guarda uno, no).
             if (published_app() && swapchain_src_ && report_state_ != kSaving) capture_wanted_ = true;
         }
     }
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
-    // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
+    // la app tiene pantalla de inicio; el DLC gratuito siempre; LSFG siempre (en gris y sin efecto si no hay Lossless.dll); y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId { kRowFps, kRowTv, kRowFolder, kRowDlc, kRowLsfg, kRowReport, kRowUpdates, kRowDownload };
     int rows(RowId* out) const {
         int n = 0;
         out[n++] = kRowFps;
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
+        out[n++] = kRowDlc;
+        out[n++] = kRowLsfg;
         if (published_app()) {
             out[n++] = kRowReport;
             out[n++] = kRowUpdates;
@@ -571,12 +583,15 @@ private:
                         set_panel(false, now);
                     } else {
                         touched_at_ = now;
-                        const int row = t.y >= kPanelHeader ? (t.y - kPanelHeader) / kPanelRow : -1;
                         RowId ids[8];
-                        if (row >= 0 && row < rows(ids)) {
+                        const int count = rows(ids), row_h = row_height(count, static_cast<int>(extent.height));
+                        const int row = t.y >= kPanelHeader ? (t.y - kPanelHeader) / row_h : -1;
+                        if (row >= 0 && row < count) {
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
+                            else if (ids[row] == kRowDlc) set_dlc(!dlc_);
+                            else if (ids[row] == kRowLsfg && has_dll_) set_lsfg(!lsfg_);  // sin la DLL, gris: nada
                             else if (ids[row] == kRowReport) start_report();
                             else if (ids[row] == kRowUpdates) set_update_notices(!update_notices_);
                             else if (ids[row] == kRowDownload) open_release_page();
@@ -624,6 +639,53 @@ private:
             close(fd);
         }
         NVN_LOG("hud: modo TV al abrir la app: %s\n", on ? "sí" : "no");
+    }
+    // Alto de cada fila: kPanelRow si caben todas encima del pie del panel; si no, lo que quepa (7 filas a 1080: 120).
+    static int row_height(int count, int h) {
+        return count > 0 ? std::clamp((h - kPanelHeader - kPanelFooter) / count, 100, kPanelRow) : kPanelRow;
+    }
+    // LSFG (generación de fotogramas con Lossless.dll): encendido con <datos>/lsfg (fichero o carpeta, donde puede estar
+    // la DLL) y sin <datos>/sin_lsfg, que manda sobre él. Se mira en vivo (framegen.cpp, una vez por segundo).
+    static bool lsfg_from_files() {
+        return access(data_file("lsfg").c_str(), F_OK) == 0 && access(data_file("sin_lsfg").c_str(), F_OK) != 0;
+    }
+    // Apagarlo crea sin_lsfg; encenderlo lo borra y crea la carpeta lsfg si no hay nada con ese nombre. Nunca borra
+    // lsfg (la DLL puede estar dentro). El interruptor enseña lo que queda en disco.
+    void set_lsfg(bool on) {
+        const std::string off_file = data_file("sin_lsfg"), dir = data_file("lsfg");
+        bool ok;
+        if (on) {
+            ok = unlink(off_file.c_str()) == 0 || errno == ENOENT;
+            if (ok && access(dir.c_str(), F_OK) != 0) ok = mkdir(dir.c_str(), 0755) == 0 || errno == EEXIST;
+        } else if (const int fd = open(off_file.c_str(), O_WRONLY | O_CREAT, 0644); fd >= 0) {
+            ok = close(fd) == 0;
+        } else {
+            ok = false;
+        }
+        const int err = ok ? 0 : errno;
+        lsfg_ = lsfg_from_files();
+        panel_dirty_ = true;
+        if (ok) NVN_LOG("hud: LSFG %s desde el panel\n", lsfg_ ? "encendido" : "apagado");
+        else NVN_LOG("hud: no se pudo cambiar LSFG: %s\n", strerror(err));
+    }
+    // "DLC gratuito": con el fichero <datos>/sin_dlc el juego no lo ve instalado desde la próxima vez que se abra (fs.cpp
+    // lo decide una vez, al arrancar).
+    // El interruptor enseña lo que queda en disco: si no se pudo crear o borrar el fichero, no cambia.
+    void set_dlc(bool on) {
+        const std::string file = data_file("sin_dlc");
+        bool ok;
+        if (on) {
+            ok = unlink(file.c_str()) == 0 || errno == ENOENT;
+        } else if (const int fd = open(file.c_str(), O_WRONLY | O_CREAT, 0644); fd >= 0) {
+            ok = close(fd) == 0;
+        } else {
+            ok = false;
+        }
+        const int err = ok ? 0 : errno;
+        dlc_ = access(file.c_str(), F_OK) != 0;
+        panel_dirty_ = true;
+        if (ok) NVN_LOG("hud: DLC gratuito al abrir la app: %s\n", dlc_ ? "sí" : "no");
+        else NVN_LOG("hud: no se pudo %s %s: %s\n", on ? "borrar" : "crear", file.c_str(), strerror(err));
     }
     void record_panel(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra, int64_t now) {
         const uint32_t w = extent.width / 3, h = extent.height;
@@ -726,13 +788,20 @@ private:
                 java.env ? java.get("https://api.github.com/repos/" + github_repo() + "/releases/latest", &status) : "";
             std::string latest = json_string(body, "tag_name");
             if (!latest.empty() && (latest[0] == 'v' || latest[0] == 'V')) latest.erase(0, 1);
+            const int state = status != 200 || latest.empty() || current.empty() ? kCheckFailed
+                              : newer_version(latest, current)                   ? kNewer
+                                                                                 : kUpToDate;
             {
+                // En mayúsculas: la fuente del panel y del aviso no tiene minúsculas ("1.5.0-RP5.6").
+                const auto upper = [](std::string v) {
+                    for (char& ch : v)
+                        if (ch >= 'a' && ch <= 'z') ch = static_cast<char>(ch - 'a' + 'A');
+                    return v;
+                };
                 std::lock_guard<std::mutex> lock(versions_mutex_);
-                latest_ = latest, current_ = current;
+                latest_ = upper(latest), current_ = upper(current);
             }
-            update_state_ = status != 200 || latest.empty() || current.empty() ? kCheckFailed
-                            : newer_version(latest, current)                   ? kNewer
-                                                                               : kUpToDate;
+            update_state_ = state;  // después de las cadenas: quien vea el estado nuevo ve ya sus versiones
             NVN_LOG("hud: esta versión %s; la última de %s en GitHub, %s (HTTP %d)\n", current.c_str(), github_repo().c_str(),
                     latest.empty() ? "?" : latest.c_str(), status);
             published_changed();
@@ -974,7 +1043,7 @@ private:
         rect(0, 0, 4, h, kEdge);  // el canto que da al juego
         text(margin, (kPanelHeader - 7 * 6) / 2, 6, es ? "AJUSTES" : "SETTINGS", kText);
         rect(4, kPanelHeader - 3, w - 4, 3, kEdge);
-        // Las filas de rows(): el contador de FPS, el modo TV y volver a elegir la carpeta del juego.
+        // Las filas de rows(): el contador de FPS, el modo TV, volver a elegir la carpeta del juego y el DLC gratuito.
         struct Row {
             const char* es;
             const char* en;
@@ -984,9 +1053,11 @@ private:
         };
         const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
                            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
-                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
+                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_},
+                           {"DLC GRATUITO", "FREE DLC", "AL ABRIR LA APP", "AT NEXT START", dlc_},
+                           {"LSFG 60 FPS", "LSFG 60 FPS", "CON LOSSLESS.DLL", "WITH LOSSLESS.DLL", lsfg_}};
         RowId ids[8];
-        const int count = rows(ids);
+        const int count = rows(ids), row_h = row_height(count, h);
         int y = kPanelHeader;
         for (int k = 0; k < count; k++) {
             if (ids[k] >= kRowReport && ids[k] <= kRowDownload) {  // las de las APKs publicadas
@@ -995,28 +1066,32 @@ private:
                 text(margin, y + 30, 4, name.c_str(), kText);
                 text(margin, y + 30 + 7 * 4 + 14, 3, hint.c_str(), kDim);
                 if (ids[k] == kRowUpdates) {  // interruptor
-                    const int sw = 132, sh = 60, sx = w - sw - margin, sy = y + (kPanelRow - sh) / 2;
+                    const int sw = 132, sh = 60, sx = w - sw - margin, sy = y + (row_h - sh) / 2;
                     pill(sx, sy, sw, sh, update_notices_ ? kGood : kOff);
                     pill(update_notices_ ? sx + sw - sh + 5 : sx + 5, sy + 5, sh - 10, sh - 10, kKnob);
                 } else {  // botón: un triángulo a la derecha
-                    for (int r = 0; r < 25; r++) rect(w - margin - 12, y + kPanelRow / 2 - 12 + r, 12 - std::abs(r - 12), 1, kDim);
+                    for (int r = 0; r < 25; r++) rect(w - margin - 12, y + row_h / 2 - 12 + r, 12 - std::abs(r - 12), 1, kDim);
                 }
-                rect(margin, y + kPanelRow - 2, w - 2 * margin, 2, kLine);
-                y += kPanelRow;
+                rect(margin, y + row_h - 2, w - 2 * margin, 2, kLine);
+                y += row_h;
                 continue;
             }
             const Row& row = all[ids[k]];
-            const int sw = 132, sh = 60, sx = w - sw - margin, sy = y + (kPanelRow - sh) / 2;
+            // LSFG sin Lossless.dll: la fila en gris, apagada y con el aviso de que falta (tocarla no hace nada).
+            const bool grey = ids[k] == kRowLsfg && !has_dll_;
+            const bool on = row.on && !grey;
+            const int sw = 132, sh = 60, sx = w - sw - margin, sy = y + (row_h - sh) / 2;
             if (row.hint_es) {
-                text(margin, y + 30, 4, es ? row.es : row.en, kText);
-                text(margin, y + 30 + 7 * 4 + 14, 3, es ? row.hint_es : row.hint_en, kDim);
+                text(margin, y + 30, 4, es ? row.es : row.en, grey ? kDim : kText);
+                const char* hint = grey ? (es ? "FALTA LOSSLESS.DLL" : "LOSSLESS.DLL MISSING") : (es ? row.hint_es : row.hint_en);
+                text(margin, y + 30 + 7 * 4 + 14, 3, hint, kDim);
             } else {
-                text(margin, y + (kPanelRow - 7 * 4) / 2, 4, es ? row.es : row.en, kText);
+                text(margin, y + (row_h - 7 * 4) / 2, 4, es ? row.es : row.en, kText);
             }
-            pill(sx, sy, sw, sh, row.on ? kGood : kOff);
-            pill(row.on ? sx + sw - sh + 5 : sx + 5, sy + 5, sh - 10, sh - 10, kKnob);
-            rect(margin, y + kPanelRow - 2, w - 2 * margin, 2, kLine);
-            y += kPanelRow;
+            pill(sx, sy, sw, sh, on ? kGood : kOff);
+            pill(on ? sx + sw - sh + 5 : sx + 5, sy + 5, sh - 10, sh - 10, grey ? kDim : kKnob);
+            rect(margin, y + row_h - 2, w - 2 * margin, 2, kLine);
+            y += row_h;
         }
         // Al pie, cómo se cierra.
         text(margin, h - 70, 3, es ? "TOCA FUERA PARA CERRAR" : "TAP OUTSIDE TO CLOSE", kDim);
@@ -1110,6 +1185,8 @@ private:
     bool panel_dirty_ = true, panel_drawn_hidden_ = false;  // hay que redibujarlo; el estado con el que se dibujó
     bool choose_folder_ = false;                   // la fila "Cambiar carpeta" (el fichero <datos>/elegir_carpeta)
     bool tv_ = false;                              // la fila "Modo TV" (el fichero <datos>/modo_tv)
+    bool has_dll_ = false, lsfg_ = false;          // la fila "LSFG" (en gris si no hay Lossless.dll; se lee al abrir el panel)
+    bool dlc_ = true;                              // la fila "DLC gratuito" (sin <datos>/sin_dlc; se lee al abrir el panel)
     uint32_t panel_w_ = 0, panel_h_ = 0;           // el tamaño con el que se crearon sus buffers
     float panel_from_ = 0.0f;                     // lo que asomaba cuando se abrió o se cerró por última vez
     int64_t panel_at_ = 0, touched_at_ = 0;       // cuándo fue eso, y la última vez que se tocó

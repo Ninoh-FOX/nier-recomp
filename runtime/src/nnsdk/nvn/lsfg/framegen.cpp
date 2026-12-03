@@ -557,7 +557,8 @@ bool FrameGen::record_blit(Slot& s, const Window& w, uint32_t image) {
 }
 
 void FrameGen::present(Window& w, Texture* t) {
-    const bool on = NVN_FLAG("lsfg");
+    // Encendido con <datos>/lsfg (fichero o la carpeta de la DLL); <datos>/sin_lsfg (el interruptor del panel) manda.
+    const bool on = NVN_FLAG("lsfg") && !NVN_FLAG("sin_lsfg");
     const Clock::time_point now = Clock::now();
     const double dt = last_ == Clock::time_point{} ? 0.0 : ms_between(last_, now);
     last_ = now;

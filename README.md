@@ -26,10 +26,18 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - **Local achievements:** the game still carries the 47 achievements of its other editions, and its own unlock calls
 >   are now recorded on the device, with a card that slides in (icon and title) when you earn one. The list shows each
 >   one's description in the 11 languages of the game. See *Achievements*.
+>   Since 1.6.0-rp5 it follows the language chosen in the game's settings in all 11 (the game numbers its languages in
+>   another order than its menu, and before that several showed another language), and the screen copies the look of
+>   the game's own menus, measured on the device: the background with its shading towards the edges and its line
+>   drawing (still, where the game slowly slides it), rows that let the background show through, the selected row's
+>   shadow, the title's shadow and the help bar with the game's own button legend (*Select / Confirm / Back*, read from
+>   the game files).
 > - **The free DLC, enabled by default:** the Switch add-on *6C2P4A118680823* (2P/9P/P2 body replicas, YoRHa uniforms,
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
->   copying anything. See *Options* (`sin_dlc`, read at start-up).
+>   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
+>   reports its full version (`1.6.0-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -57,8 +65,8 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
 >   option or `sin_vibracion`) has not been verified on the device.
 > - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
-> - The *update notices* still look at the original project. This APK has a different signature: to change from one to
->   the other you must uninstall first. Game files and saves live in your own folder and are not removed by that, but
+> - This APK has a different signature from the original project's: to change from one to the other you must uninstall
+>   first. Game files and saves live in your own folder and are not removed by that, but
 >   make a backup first.
 >
 > **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices;
@@ -130,13 +138,17 @@ may stutter while its shaders are translated and compiled; they are cached for t
   Y on the left. You can change the mode from the quick settings while the game is running. Any other controller, over
   USB or Bluetooth (a DualSense, for example), is read by position too: its bottom button is B.
 - **Settings panel.** Swipe in from the right edge of the screen (the system's back gesture, the one that shows an arrow)
-  and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered) and *Change
-  folder*, which brings the folder screen back the next time you open the app. The same swipe, a tap outside the panel
+  and a panel slides out over the game. It has a switch for the FPS counter (your choice is remembered), *Change
+  folder*, which brings the folder screen back the next time you open the app, *Free DLC* (on by default; the
+  change applies the next time you open the app; it is the `sin_dlc` file) and *LSFG 60 FPS* (greyed out, with
+  *LOSSLESS.DLL MISSING*, until `Lossless.dll` is found; frame generation, read live about once a second; if the DLL was not there when the game started, restart it;
+  it creates or removes `sin_lsfg` and never touches the DLL). The same swipe, a tap outside the panel
   or a few seconds without touching it hide it again.
 - **Achievements.** With the pause menu open, an **ACHIEVEMENTS** button appears under the *SYSTEM* tab (touch only, so
   it does not get in the way of the controls). It opens the list of the 47 achievements, with the game's own icons and
   titles in the language chosen in the game's settings, a one-line description of what earns each one, and the date of
-  the ones you have; locked ones show `????` (tap one to see its title and description, which may spoil the story). It
+  the ones you have; locked ones show `????` (tap one to see its title, which may spoil the story; its description
+  shows `???????` until you earn it). It
   looks like the game's own menus: move the highlighted row with the D-pad or by tapping it, press A (or tap the
   highlighted row) to show or hide a locked one, scroll with your finger; B, Back or
   the on-screen *BACK* button close it, and the game does not see those presses. It plays the game's own menu sounds
@@ -148,8 +160,8 @@ may stutter while its shaders are translated and compiled; they are cached for t
   [issue](https://github.com/Ninoh-FOX/nier-recomp/issues) and attach those files (look at them first: the log contains the
   names of your folders).
 - **Update notices** (settings panel, on by default): about eight seconds after the game starts, the app asks GitHub's
-  public API which release is the latest (a single request, without an account; nothing about you or your game is sent).
-  If there is a newer one, a banner says so and *Get vX.Y.Z* opens its page; install that APK over this one. Switch it
+  public API which release of [this fork](https://github.com/Ninoh-FOX/nier-recomp/releases) is the latest (a single
+  request, without an account; nothing about you or your game is sent). If there is a newer one, a banner says so and *Get vX.Y.Z* opens its page; install that APK over this one. Switch it
   off and the app makes no network request at all.
 
 ## Options
@@ -160,11 +172,12 @@ at start-up.
 | Name | Effect |
 |---|---|
 | `lsfg/` | Frame generation (Lossless Scaling's LSFG) to show ~60 fps. Needs **your own** `Lossless.dll` from the Windows app *Lossless Scaling* (sold on Steam), copied into that `lsfg` folder or to `Download/Lossless.dll`. Not included here. Tested: menus can show doubled text while the cursor moves (see *Known limits*). |
+| `sin_lsfg` | Turns frame generation off even if `lsfg` exists (the *LSFG 60 FPS* switch in the settings panel; read live, about once a second). |
 | `sin_fps` | Hides the FPS counter (the same switch as in the settings panel). |
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
 | `botones_xbox`, `botones_retro` | Force the face buttons to be read by position (`botones_xbox`) or by name (`botones_retro`) if a controller comes out swapped. |
-| `sin_dlc` | Do not report the free DLC (6C2P4A118680823) as installed: its key items stay out of the game. By default the port writes the DLC's flag file, generated by `tools/dlc_cpk.py` (6 KB), to `aoc_port/1/` in the game folder; if you put your own extracted add-on in `aoc/1/` (or point `rutas.txt` at it with `aoc 1=`), that one is used instead; that folder must hold `data500.cpk` at its root. Read at start-up. |
+| `sin_dlc` | Do not report the free DLC (6C2P4A118680823) as installed: its key items stay out of the game (the same switch as *Free DLC* in the settings panel). By default the port writes the DLC's flag file, generated by `tools/dlc_cpk.py` (6 KB), to `aoc_port/1/` in the game folder; if you put your own extracted add-on in `aoc/1/` (or point `rutas.txt` at it with `aoc 1=`), that one is used instead; that folder must hold `data500.cpk` at its root. Read at start-up. |
 | `registro` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
 ## How it works
@@ -228,6 +241,39 @@ conseguidos desde esta versión. La firma es distinta de la del original: hay qu
 a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
 principio.
 
+### Novedades de v1.6.0-rp5
+
+- **Logros en el idioma correcto.** El juego numera sus idiomas en otro orden que el menú, y la lista de logros salía
+  en otro idioma en francés, italiano, alemán, ruso, neerlandés, chino y coreano (en español, inglés y japonés iba
+  bien). Ahora sale en el idioma elegido en los ajustes del juego. Además, en chino los títulos se toman del fichero
+  del juego que sí los tiene (antes habrían salido como «#1», «#2»…) y los títulos que el juego parte en dos líneas
+  salen enteros (por ejemplo, en francés, *Début d'une autre bataille*).
+- **Descripciones solo de los logros conseguidos.** En un logro bloqueado, tocar la fila (o pulsar A) enseña solo su
+  título; en lugar de la descripción sale `???????` hasta que lo consigues.
+- **Textos ajustados a su sitio.** Si un texto de la pantalla de logros no cabe en su sitio (por ejemplo el botón
+  *ДОСТИЖЕНИЯ* en ruso, o un título largo), se reduce el tamaño de la letra hasta un mínimo (por debajo de él se
+  cortaría).
+- **Nuevos interruptores en el panel de ajustes.** En el panel que sale deslizando desde el borde derecho hay dos filas
+  nuevas:
+  - *DLC gratuito*, encendida de serie. Apagarla crea el fichero `sin_dlc` (y encenderla lo borra); el cambio se
+    aplica la próxima vez que abras la app.
+  - *LSFG 60 FPS*, la generación de fotogramas con `Lossless.dll`; si la app no encuentra la DLL sale en gris, con
+    el aviso *FALTA LOSSLESS.DLL*, y no se puede encender. Se lee en
+    vivo, más o menos una vez por segundo; si la DLL no estaba al abrir el juego, hay que reiniciarlo para que
+    funcione. Apagarla crea el fichero `sin_lsfg` (encenderla lo borra y crea la carpeta `lsfg` si no existe); nunca
+    toca la DLL.
+- **La pantalla de logros, con el aspecto de los menús del juego.** Medido en el menú del juego en la consola: el
+  fondo con su degradado hacia los bordes, su retícula y su dibujo de líneas y arcos (quieto; en el juego se desliza
+  despacio); las filas dejan ver el fondo como las del juego, la elegida con su sombra y sus líneas, y el título con su
+  sombra. Abajo, la barra de ayuda de los menús, con la leyenda de botones del juego (*Seleccionar / Confirmar /
+  Atrás*, con las palabras de sus propios ficheros en cada idioma); tocar *Atrás* cierra la pantalla. El botón
+  *LOGROS* del menú, en el mismo sepia que las pestañas.
+- **El stick izquierdo mueve de una en una.** En la lista de logros, un toque breve del stick bajaba dos filas; ahora
+  se comporta como la cruceta (una fila y, si lo mantienes, repite).
+- **Avisos de versión de este fork.** Los avisos y el botón *Descargar* miran ahora las releases de este fork (antes
+  miraban las del port original), y la APK lleva su versión completa (`1.6.0-rp5`), así que avisa cuando sale una
+  versión nueva del fork.
+
 ### Novedades de v1.5.0-rp5.5
 
 - **Descripciones de los logros.** Cada fila de la lista de logros muestra ahora, debajo del título, una línea con lo
@@ -270,12 +316,12 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
   grandes para el juego). Probado en la Flip 2.
 - Los botones quedan donde están en la consola original del juego en los dos modos del mando de la Retroid (Xbox y
   Retro), y cualquier otro mando, por USB o Bluetooth, se lee por posición. Deslizando un dedo desde el borde derecho de
-  la pantalla sale un panel de ajustes, con el interruptor del contador de FPS y el de volver a elegir la
-  carpeta. Con la carpeta ya elegida, la app abre el juego directamente.
+  la pantalla sale un panel de ajustes, con el interruptor del contador de FPS, el de volver a elegir la
+  carpeta y el del DLC gratuito. Con la carpeta ya elegida, la app abre el juego directamente.
 - En ese panel también está *Guardar reporte*: el log, una captura del momento en que abriste el panel e información del
   aparato van a `reports/` dentro de la carpeta del juego, sin enviarse a ningún sitio; para avisar de un fallo, abre un
   [issue](https://github.com/Ninoh-FOX/nier-recomp/issues) y adjúntalos. Y los *avisos de versión* (encendidos de serie): al
-  abrir el juego, la app pregunta a la API pública de GitHub cuál es la última release (una sola petición, sin cuenta ni
+  abrir el juego, la app pregunta a la API pública de GitHub cuál es la última release de este fork (una sola petición, sin cuenta ni
   datos tuyos) y, si hay una más nueva, lo avisa y *Descargar* abre su página. Apagados, la app no usa la red.
 - Proyecto de fans, gratis (las donaciones son opcionales y no desbloquean nada), sin relación con el fabricante de la consola ni
   con Square Enix, PlatinumGames.

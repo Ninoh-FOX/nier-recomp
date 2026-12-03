@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "nnsdk/host.h"
@@ -45,11 +46,12 @@ constexpr int64_t kCardNs = 5'000'000'000, kCardSlideNs = 300'000'000;
 // La pantalla: cabecera, lista y barra de ayuda abajo (como la de los menús del juego). Cada fila: título, descripción y
 // la línea de la fecha (o del estado), a estas alturas desde su borde de arriba.
 constexpr int kTitleY = 12, kDescY = 60, kLine2Y = 126;
-constexpr int kListX = 120, kListW = 1680, kListY = 170, kListBottom = 960, kRowH = 140, kRowGap = 8;
+constexpr int kListX = 120, kListW = 1680, kListY = 170, kListBottom = 899, kRowH = 140, kRowGap = 12;
 constexpr int kRowPitch = kRowH + kRowGap;
+constexpr int kListPad = kRowGap;  // hueco arriba y abajo de la lista: para las reglas y la sombra de la primera y la última
 constexpr int kListIcon = kRowH;  // lado del icono en la lista: todo el alto de la fila (los del juego miden 256)
-constexpr int kBarY = 990, kBarH = 56;
-constexpr int kBackW = 260;  // el botón «ATRÁS» a la derecha de la barra
+constexpr int kBarY = 911, kBarH = 79;  // la barra de ayuda de los menús del juego: y 911..990
+constexpr int kBorderTopY = 136, kBorderBottomY = 1011;  // los bordes con puntos: bajo la cabecera y bajo la barra
 
 struct Rgb {
     uint8_t r, g, b;
@@ -66,26 +68,95 @@ constexpr Rgb kTextOnDim{165, 161, 142};
 constexpr Rgb kInk{67, 64, 57};        // texto y cuadros oscuros
 constexpr Rgb kInkDim{116, 112, 98};
 constexpr Rgb kLine{150, 146, 128};
+// El fondo de los menús del juego (medido en el «Menú principal» tras elegir partida, 1920x1080): una retícula de celdas
+// claras separadas por líneas algo más oscuras, cada 7,2 px (1080/150; líneas de ~2 px centradas en x ≡ 0,91 e
+// y ≡ 4,49), con un degradado que oscurece hacia los bordes y en las esquinas apaga la retícula. Se guarda como dos mallas
+// de 17x10 nodos (cada 120 px, de borde a borde; celdas y líneas por separado), tomadas de un polinomio de grado 6
+// ajustado a los píxeles sin elementos (descartando las líneas y arcos decorativos), que se interpolan;
+// a la izquierda de las listas, una barra ancha y otra fina; y bajo las pestañas y al pie, una línea con pestañitas
+// colgando y grupos de tres puntos, cada 76,8 px (1920/25).
+constexpr int kBgCols = 17, kBgRows = 10;
+constexpr float kGridPeriod = 7.2f, kGridLineX = 0.91f, kGridLineY = 4.49f, kGridHalfLine = 1.0f;
+constexpr Rgb kBgCell[kBgRows][kBgCols] = {
+    {{138, 134, 118}, {162, 158, 139}, {179, 174, 152}, {189, 185, 161}, {196, 191, 167}, {199, 195, 170}, {201, 197, 172}, {202, 198, 173}, {202, 198, 173}, {201, 197, 173}, {200, 195, 171}, {197, 192, 169}, {192, 188, 165}, {185, 180, 159}, {173, 168, 148}, {154, 150, 132}, {126, 123, 108}},
+    {{142, 139, 122}, {167, 162, 143}, {182, 178, 156}, {192, 187, 164}, {198, 193, 169}, {201, 196, 172}, {203, 198, 174}, {203, 198, 175}, {203, 199, 175}, {203, 198, 175}, {203, 198, 174}, {201, 196, 173}, {198, 193, 170}, {192, 187, 165}, {182, 178, 156}, {166, 162, 142}, {140, 137, 120}},
+    {{150, 146, 128}, {173, 168, 148}, {187, 183, 160}, {196, 191, 168}, {200, 196, 172}, {203, 198, 174}, {203, 199, 175}, {204, 199, 176}, {204, 199, 176}, {204, 199, 175}, {203, 199, 175}, {203, 198, 174}, {201, 196, 172}, {196, 192, 169}, {188, 184, 161}, {174, 170, 149}, {150, 147, 128}},
+    {{156, 152, 133}, {178, 173, 152}, {191, 186, 164}, {199, 194, 170}, {202, 197, 174}, {204, 199, 175}, {204, 199, 176}, {204, 199, 176}, {204, 199, 176}, {204, 199, 176}, {204, 199, 175}, {204, 199, 175}, {202, 197, 174}, {199, 194, 171}, {192, 187, 165}, {179, 175, 153}, {157, 153, 134}},
+    {{159, 155, 135}, {180, 176, 154}, {193, 188, 166}, {200, 195, 172}, {203, 198, 175}, {204, 199, 176}, {204, 199, 176}, {204, 199, 176}, {203, 198, 175}, {203, 198, 175}, {204, 199, 176}, {204, 199, 175}, {203, 198, 175}, {200, 195, 172}, {194, 189, 166}, {182, 177, 156}, {160, 156, 137}},
+    {{159, 155, 135}, {180, 176, 154}, {193, 188, 165}, {200, 195, 172}, {203, 198, 175}, {204, 199, 176}, {204, 199, 176}, {204, 199, 176}, {203, 198, 175}, {203, 198, 175}, {204, 199, 176}, {204, 199, 175}, {203, 198, 175}, {200, 196, 172}, {194, 189, 166}, {182, 177, 156}, {160, 156, 137}},
+    {{156, 152, 133}, {178, 173, 152}, {191, 186, 164}, {199, 194, 170}, {202, 197, 174}, {204, 199, 175}, {204, 199, 176}, {204, 199, 176}, {203, 199, 176}, {204, 199, 176}, {204, 199, 176}, {204, 199, 175}, {203, 198, 174}, {199, 194, 171}, {192, 187, 165}, {179, 175, 154}, {157, 153, 134}},
+    {{151, 147, 129}, {174, 169, 149}, {188, 183, 161}, {196, 192, 168}, {201, 196, 172}, {203, 198, 174}, {204, 199, 175}, {204, 199, 176}, {204, 199, 176}, {204, 199, 176}, {203, 199, 175}, {203, 198, 174}, {201, 196, 173}, {197, 192, 169}, {189, 184, 162}, {174, 170, 149}, {151, 147, 129}},
+    {{143, 140, 122}, {167, 163, 143}, {183, 178, 157}, {192, 188, 165}, {198, 193, 170}, {201, 196, 172}, {202, 197, 174}, {203, 198, 174}, {203, 198, 175}, {203, 198, 175}, {203, 198, 174}, {202, 197, 173}, {199, 194, 171}, {194, 189, 166}, {184, 180, 158}, {169, 165, 145}, {144, 140, 123}},
+    {{132, 130, 114}, {157, 154, 135}, {174, 170, 149}, {184, 181, 158}, {191, 187, 164}, {195, 191, 167}, {198, 194, 170}, {199, 195, 171}, {200, 196, 172}, {201, 196, 172}, {201, 196, 172}, {199, 195, 171}, {197, 192, 168}, {191, 186, 164}, {181, 177, 155}, {165, 161, 142}, {139, 136, 120}},
+};
+constexpr Rgb kBgLine[kBgRows][kBgCols] = {
+    {{136, 133, 117}, {162, 158, 139}, {179, 174, 153}, {189, 184, 161}, {195, 189, 165}, {197, 192, 168}, {198, 193, 168}, {198, 193, 168}, {198, 193, 168}, {197, 192, 168}, {196, 191, 167}, {194, 189, 166}, {190, 186, 163}, {184, 179, 158}, {173, 168, 148}, {155, 152, 134}, {130, 126, 111}},
+    {{145, 141, 124}, {168, 164, 144}, {182, 178, 156}, {190, 186, 163}, {195, 190, 166}, {197, 192, 168}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 168}, {196, 191, 168}, {194, 189, 166}, {190, 185, 162}, {181, 177, 155}, {167, 163, 143}, {145, 141, 124}},
+    {{153, 149, 131}, {173, 169, 148}, {186, 181, 159}, {193, 188, 165}, {196, 191, 168}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {196, 191, 168}, {193, 188, 165}, {186, 181, 159}, {173, 169, 149}, {153, 150, 131}},
+    {{158, 154, 135}, {177, 172, 151}, {188, 183, 161}, {194, 189, 166}, {197, 192, 168}, {198, 193, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {198, 193, 169}, {197, 192, 168}, {194, 189, 166}, {188, 183, 161}, {177, 172, 151}, {158, 154, 135}},
+    {{160, 156, 137}, {178, 174, 153}, {189, 184, 162}, {195, 190, 167}, {197, 192, 169}, {198, 193, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {198, 193, 169}, {197, 192, 168}, {195, 190, 166}, {189, 184, 162}, {178, 174, 153}, {161, 157, 137}},
+    {{160, 156, 137}, {178, 174, 152}, {189, 184, 162}, {195, 190, 166}, {197, 192, 169}, {198, 193, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {198, 193, 169}, {197, 192, 169}, {195, 190, 166}, {189, 184, 162}, {178, 174, 153}, {161, 156, 137}},
+    {{157, 153, 135}, {176, 172, 151}, {188, 183, 161}, {194, 189, 166}, {197, 192, 168}, {198, 193, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {198, 192, 169}, {197, 192, 168}, {194, 189, 166}, {188, 183, 161}, {177, 172, 151}, {158, 154, 135}},
+    {{152, 148, 130}, {173, 168, 148}, {185, 181, 159}, {192, 188, 165}, {196, 191, 167}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {197, 192, 169}, {196, 191, 167}, {192, 188, 165}, {185, 181, 159}, {173, 169, 148}, {152, 149, 130}},
+    {{144, 140, 123}, {167, 163, 143}, {181, 177, 155}, {190, 185, 162}, {194, 190, 166}, {196, 192, 168}, {197, 192, 169}, {197, 192, 169}, {197, 193, 169}, {198, 193, 169}, {198, 193, 169}, {197, 192, 168}, {195, 190, 167}, {191, 186, 163}, {182, 178, 156}, {168, 164, 144}, {145, 141, 124}},
+    {{132, 129, 113}, {158, 155, 136}, {175, 172, 151}, {186, 182, 160}, {193, 188, 165}, {196, 192, 168}, {198, 194, 169}, {199, 195, 170}, {200, 195, 171}, {200, 195, 171}, {200, 195, 171}, {199, 194, 170}, {196, 192, 168}, {191, 186, 164}, {180, 176, 155}, {163, 160, 141}, {137, 134, 118}},
+};
+// Las filas y ventanas del juego oscurecen lo que tienen debajo (se ve la retícula a través), por canal: la normal ×0,87
+// y la elegida ×0,36 (medido en el Menú principal); la elegida, con sombra a la derecha y abajo y una regla oscura
+// 7 px por encima y por debajo.
+constexpr float kRowOffMul[3] = {0.874f, 0.871f, 0.867f}, kRowOnMul[3] = {0.368f, 0.362f, 0.362f};
+constexpr float kShadowRight[] = {0.53f, 0.74f, 0.80f, 0.84f, 0.88f, 0.92f, 0.96f};  // columnas tras el borde derecho
+constexpr float kShadowBelow[] = {0.54f, 0.76f, 0.80f, 0.82f, 0.90f};               // filas bajo el borde inferior
+constexpr float kRule[] = {0.66f, 0.28f, 0.70f};                                    // la regla: tres filas
+// El título de la pantalla lleva sombra: el mismo texto desplazado (8,5; 8,5) que oscurece ×0,79.
+constexpr float kTitleShadowOffset = 8.5f, kTitleShadowMul = 0.79f;
+// La barra de ayuda (y 912..989, x 60..1854): una capa clara (a·fondo + b, por canal) con dos barras oscuras a la
+// izquierda (x 62..75 y 83..86), sombra debajo (y 990..994), borde oscuro a la derecha (x 1855..1859) y un cuadradito
+// (x 1827..1842, y 966..981); a la izquierda el texto de ayuda (x 121, base 961) y a la derecha la leyenda de botones
+// del juego (termina en x 1817, base 962): «(L) Seleccionar  (A) Confirmar  (B) Atrás».
+constexpr float kBarMulA[3] = {0.760f, 0.779f, 0.779f}, kBarAddB[3] = {59.9f, 54.6f, 48.3f};
+constexpr float kBarShadowBelow[] = {0.98f, 0.80f, 0.59f, 0.69f, 0.87f};  // y 990..994
+constexpr float kBarEdgeRight[] = {0.87f, 0.61f, 0.67f, 0.72f, 0.82f};    // x 1855..1859
+constexpr Rgb kBarStub{57, 55, 48};
+constexpr Rgb kGlyphLetter{199, 193, 170};
+constexpr Rgb kButtonFill{152, 148, 129};  // el botón LOGROS: el fondo del menú en su sitio ×0,87, como las pestañas
+// El dibujo del fondo: rectas a 45° (x − y = c, entre y0 e y1) y circunferencias; cada trazo oscurece ×0,904 en su
+// centro y se desvanece a 1,75 px (medido en el Menú principal; el juego lo desliza despacio: aquí queda quieto).
+struct BgLine {
+    float c, y0, y1;
+};
+constexpr BgLine kBgLines[] = {{-81.07f, 0, 1080}, {3.23f, 0, 1080},     {87.35f, 0, 851},
+                               {752.27f, 146, 1080}, {828.26f, 41, 1080}, {914.23f, 144, 1080}};
+struct BgArc {
+    float cx, cy, r;
+};
+constexpr BgArc kBgArcs[] = {{1917.4f, 1080.4f, 577.2f}, {1918.3f, 1086.1f, 598.4f}, {39.5f, 22.2f, 555.9f}, {-42.0f, -27.1f, 628.8f}};
+constexpr float kStrokeDark = 0.096f, kStrokeHalf = 1.75f;
+constexpr float kListBarShade = 0.89f;  // las barras oscurecen lo que tienen debajo: 153 sobre 172 en el juego
+constexpr Rgb kBorderLight{168, 163, 142}, kBorderMid{100, 97, 86}, kBorderDark{52, 49, 43}, kBorderLow{130, 127, 112};
+constexpr Rgb kBorderInk{56, 54, 47};
+constexpr Rgb kCursor{61, 59, 50};     // la plumilla del cursor y sus dos puntos
+constexpr Rgb kCursorHole{193, 189, 167};
 constexpr Rgb kCard{55, 54, 45};       // la tarjeta del aviso (como la pestaña elegida)
 constexpr Rgb kCardText{218, 214, 196};
 constexpr Rgb kCardDim{160, 156, 138};
 
 // Textos propios del port en los 11 idiomas del juego (el orden de su menú).
 struct Strings {
-    const char *title, *unlocked, *got, *locked, *reveal, *back;
+    const char *title, *unlocked, *got, *locked, *reveal, *back, *help;
 };
 constexpr Strings kStrings[logros::kLanguages] = {
-    {"実績", "実績解除", "獲得:", "未獲得", "タップでタイトルと説明を表示", "戻る"},
-    {"ACHIEVEMENTS", "ACHIEVEMENT UNLOCKED", "Unlocked:", "Locked", "Tap to show the title and description", "BACK"},
-    {"SUCCÈS", "SUCCÈS DÉBLOQUÉ", "Obtenu :", "Verrouillé", "Touchez pour voir le titre et la description", "RETOUR"},
-    {"OBIETTIVI", "OBIETTIVO SBLOCCATO", "Ottenuto:", "Bloccato", "Tocca per vedere titolo e descrizione", "INDIETRO"},
-    {"ERFOLGE", "ERFOLG FREIGESCHALTET", "Erhalten:", "Gesperrt", "Tippen, um Titel und Beschreibung zu sehen", "ZURÜCK"},
-    {"LOGROS", "LOGRO DESBLOQUEADO", "Conseguido:", "Bloqueado", "Toca para ver el título y la descripción", "ATRÁS"},
-    {"ДОСТИЖЕНИЯ", "ДОСТИЖЕНИЕ ПОЛУЧЕНО", "Получено:", "Не получено", "Коснитесь, чтобы увидеть название и описание", "НАЗАД"},
-    {"PRESTATIES", "PRESTATIE BEHAALD", "Behaald:", "Vergrendeld", "Tik om titel en beschrijving te zien", "TERUG"},
-    {"成就", "成就解锁", "获得：", "未解锁", "点击查看标题和说明", "返回"},
-    {"成就", "成就解鎖", "獲得：", "未解鎖", "點擊查看標題和說明", "返回"},
-    {"업적", "업적 달성", "획득:", "미달성", "눌러서 제목과 설명 보기", "뒤로"},
+    {"実績", "実績解除", "獲得:", "未獲得", "タップでタイトルを表示", "戻る", "実績を確認します。"},
+    {"ACHIEVEMENTS", "ACHIEVEMENT UNLOCKED", "Unlocked:", "Locked", "Tap to show the title", "BACK", "View your achievements."},
+    {"SUCCÈS", "SUCCÈS DÉBLOQUÉ", "Obtenu :", "Verrouillé", "Touchez pour voir le titre", "RETOUR", "Consultez vos succès."},
+    {"OBIETTIVI", "OBIETTIVO SBLOCCATO", "Ottenuto:", "Bloccato", "Tocca per vedere il titolo", "INDIETRO", "Visualizza i tuoi obiettivi."},
+    {"ERFOLGE", "ERFOLG FREIGESCHALTET", "Erhalten:", "Gesperrt", "Tippen, um den Titel zu sehen", "ZURÜCK", "Sieh dir deine Erfolge an."},
+    {"LOGROS", "LOGRO DESBLOQUEADO", "Conseguido:", "Bloqueado", "Toca para ver el título", "ATRÁS", "Consulta tus logros."},
+    {"ДОСТИЖЕНИЯ", "ДОСТИЖЕНИЕ ПОЛУЧЕНО", "Получено:", "Не получено", "Коснитесь, чтобы увидеть название", "НАЗАД", "Просмотр ваших достижений."},
+    {"PRESTATIES", "PRESTATIE BEHAALD", "Behaald:", "Vergrendeld", "Tik om de titel te zien", "TERUG", "Bekijk je prestaties."},
+    {"成就", "成就解锁", "获得：", "未解锁", "点击查看标题", "返回", "查看成就。"},
+    {"成就", "成就解鎖", "獲得：", "未解鎖", "點擊查看標題", "返回", "查看成就。"},
+    {"업적", "업적 달성", "획득:", "미달성", "눌러서 제목 보기", "뒤로", "업적을 확인합니다."},
 };
 
 // Idioma: el de los textos del juego; si aún no se sabe, español o inglés según el sistema.
@@ -103,10 +174,70 @@ int system_language() {
 struct Image {
     int w = 0, h = 0;
     std::vector<uint8_t> px;
+    int back_x0 = -1;  // en la pantalla de logros: dónde empieza «(B) Atrás» (x en px de 1080p), para el toque
     void init(int width, int height, Rgb c) {
         w = width, h = height;
         px.assign(size_t(w) * h * 4, 255);
         for (size_t k = 0; k < size_t(w) * h; k++) px[4 * k] = c.r, px[4 * k + 1] = c.g, px[4 * k + 2] = c.b;
+    }
+    // Un píxel mezclado con cobertura a (0..1).
+    void mix(int x, int y, Rgb c, float a) {
+        if (x < 0 || y < 0 || x >= w || y >= h || a <= 0) return;
+        a = std::min(a, 1.0f);
+        uint8_t* p = &px[(size_t(y) * w + x) * 4];
+        p[0] = uint8_t(std::lround(c.r * a + p[0] * (1 - a))), p[1] = uint8_t(std::lround(c.g * a + p[1] * (1 - a)));
+        p[2] = uint8_t(std::lround(c.b * a + p[2] * (1 - a)));
+    }
+    // Un círculo (o elipse) relleno, con el borde suavizado; centro y radios en píxeles de esta imagen.
+    void dot(float cx, float cy, float rx, float ry, Rgb c, int clip_y0 = 0, int clip_y1 = 1 << 30) {
+        for (int y = int(std::floor(cy - ry - 1)); y <= int(std::ceil(cy + ry + 1)); y++) {
+            if (y < clip_y0 || y >= clip_y1) continue;
+            for (int x = int(std::floor(cx - rx - 1)); x <= int(std::ceil(cx + rx + 1)); x++) {
+                const float dx = (x + 0.5f - cx) / rx, dy = (y + 0.5f - cy) / ry;
+                const float d = (std::sqrt(dx * dx + dy * dy) - 1) * std::min(rx, ry);  // ~ distancia al borde en píxeles
+                mix(x, y, c, 0.5f - d);
+            }
+        }
+    }
+    // Multiplica un píxel por f (por canal) o lo pasa por a·p + b.
+    void mul_px(int x, int y, const float* f) {
+        if (x < 0 || y < 0 || x >= w || y >= h) return;
+        uint8_t* p = &px[(size_t(y) * w + x) * 4];
+        for (int k = 0; k < 3; k++) p[k] = uint8_t(std::clamp<long>(std::lround(p[k] * f[k]), 0, 255));
+    }
+    void mul(int x0, int y0, int rw, int rh, const float* f) {
+        for (int y = std::max(0, y0); y < std::min(h, y0 + rh); y++)
+            for (int x = std::max(0, x0); x < std::min(w, x0 + rw); x++) mul_px(x, y, f);
+    }
+    void mul(int x0, int y0, int rw, int rh, float f) {
+        const float f3[3] = {f, f, f};
+        mul(x0, y0, rw, rh, f3);
+    }
+    void affine(int x0, int y0, int rw, int rh, const float* a, const float* b) {
+        for (int y = std::max(0, y0); y < std::min(h, y0 + rh); y++)
+            for (int x = std::max(0, x0); x < std::min(w, x0 + rw); x++) {
+                uint8_t* p = &px[(size_t(y) * w + x) * 4];
+                for (int k = 0; k < 3; k++) p[k] = uint8_t(std::clamp<long>(std::lround(p[k] * a[k] + b[k]), 0, 255));
+            }
+    }
+    // Una figura con el borde suavizado: inside(x, y) en píxeles de esta imagen, 4x4 muestras por píxel en la caja dada.
+    template <class F>
+    void cover(float x0, float y0, float x1, float y1, Rgb c, F inside) {
+        for (int y = std::max(0, int(std::floor(y0))); y < std::min(h, int(std::ceil(y1))); y++)
+            for (int x = std::max(0, int(std::floor(x0))); x < std::min(w, int(std::ceil(x1))); x++) {
+                int n = 0;
+                for (int sy = 0; sy < 4; sy++)
+                    for (int sx = 0; sx < 4; sx++) n += inside(x + (sx + 0.5f) / 4, y + (sy + 0.5f) / 4);
+                if (n) mix(x, y, c, n / 16.0f);
+            }
+    }
+    // Oscurece un rectángulo (multiplica por f lo que ya hay).
+    void shade(int x0, int y0, int rw, int rh, float f) {
+        for (int y = std::max(0, y0); y < std::min(h, y0 + rh); y++)
+            for (int x = std::max(0, x0); x < std::min(w, x0 + rw); x++) {
+                uint8_t* p = &px[(size_t(y) * w + x) * 4];
+                for (int k = 0; k < 3; k++) p[k] = uint8_t(std::lround(p[k] * f));
+            }
     }
     void rect(int x0, int y0, int rw, int rh, Rgb c) {
         for (int y = std::max(0, y0); y < std::min(h, y0 + rh); y++)
@@ -135,6 +266,22 @@ void blend(Image& dst, const Mask& m, int x, int y, Rgb c, int clip_y0 = 0, int 
             p[0] = uint8_t((c.r * a + p[0] * (255 - a)) / 255);
             p[1] = uint8_t((c.g * a + p[1] * (255 - a)) / 255);
             p[2] = uint8_t((c.b * a + p[2] * (255 - a)) / 255);
+        }
+    }
+}
+// Oscurece con una máscara: multiplica por f donde la máscara cubre (la sombra del título).
+void shade_mask(Image& dst, const Mask& m, int x, int y, float f, int clip_y0 = 0, int clip_y1 = 1 << 30) {
+    for (int my = 0; my < m.h; my++) {
+        const int dy = y + my;
+        if (dy < std::max(0, clip_y0) || dy >= std::min(dst.h, clip_y1)) continue;
+        for (int mx = 0; mx < m.w; mx++) {
+            const int dx = x + mx;
+            if (dx < 0 || dx >= dst.w) continue;
+            const int a = m.a[size_t(my) * m.w + mx];
+            if (!a) continue;
+            uint8_t* p = &dst.px[(size_t(dy) * dst.w + dx) * 4];
+            const float k = 1 - (1 - f) * a / 255.0f;
+            for (int c = 0; c < 3; c++) p[c] = uint8_t(std::lround(p[c] * k));
         }
     }
 }
@@ -235,19 +382,25 @@ public:
         if (env_) java_vm()->DetachCurrentThread();
     }
     // Ancho en píxeles de un texto de una línea a ese tamaño (-1 si no se pudo medir).
-    float measure(const std::string& utf8, float size) {
+    float measure(const std::string& utf8, float size, bool bold = false, float spacing = 0) {
         float width = -1;
         if (!env_ || utf8.empty() || env_->PushLocalFrame(8) != JNI_OK) return failed(), width;
         jobject paint = env_->NewObject(paint_class_, paint_init_, 1 /* ANTI_ALIAS_FLAG */);
         jstring s = env_->NewStringUTF(utf8.c_str());
         if (!failed() && paint && s) {
             env_->CallVoidMethod(paint, set_size_, size);
-            env_->CallObjectMethod(paint, set_typeface_, regular_);
+            env_->CallObjectMethod(paint, set_typeface_, bold ? bold_ : regular_);
+            if (spacing > 0) env_->CallVoidMethod(paint, set_spacing_, spacing);
             width = env_->CallFloatMethod(paint, measure_, s);
             if (failed()) width = -1;
         }
         env_->PopLocalFrame(nullptr);
         return width;
+    }
+    // Como render(), pero si no cabe en max_w baja la letra de píxel en píxel hasta min_size (por debajo, se recorta).
+    Mask fit(const std::string& utf8, int size, int min_size, bool bold, float spacing, int max_w) {
+        for (float w; size > min_size && (w = measure(utf8, size, bold, spacing)) > 0 && w + 2 > max_w;) size--;
+        return render(utf8, size, bold, spacing, max_w);
     }
     // La máscara de un texto de una línea: alto = ascenso + descenso; recortado a max_w.
     Mask render(const std::string& utf8, float size, bool bold, float spacing, int max_w) {
@@ -306,7 +459,8 @@ private:
 class Text {
 public:
     bool init() { return false; }
-    float measure(const std::string&, float) { return -1; }
+    float measure(const std::string&, float, bool = false, float = 0) { return -1; }
+    Mask fit(const std::string&, int, int, bool, float, int) { return {}; }
     Mask render(const std::string&, float, bool, float, int) { return {}; }
 };
 #endif
@@ -316,7 +470,7 @@ struct Request {
     int extent_w = 0, extent_h = 0;
     bool screen = false;  // la pantalla abierta: hay que componerla
     int scroll = 0;       // en píxeles de 1920x1080, desde el principio de la lista
-    uint64_t reveal = 0;  // los bloqueados cuyo título y descripción se enseñan (bit por id)
+    uint64_t reveal = 0;  // los bloqueados cuyo título se enseña (bit por id)
     int selected = 0;     // la fila elegida
     int card = -1;        // id del aviso que hay que preparar
 };
@@ -358,6 +512,7 @@ public:
                 lang_ = lang, w_ = r.extent_w, h_ = r.extent_h;
                 sx_ = float(w_) / kBaseW, sy_ = float(h_) / kBaseH, s_ = std::min(sx_, sy_);
                 load_resources();
+                build_background();
                 publish_button();
                 done = Request{};
                 done_unlocked = ~0ull;
@@ -423,22 +578,33 @@ private:
         desc_masks_.assign(kIds, Mask{});
         card_titles_.assign(kIds, Mask{});
         for (int id = 0; id < kIds; id++) {
-            title_masks_[id] = text_.render(titles_[id], S(36), false, 0, title_max_w());
-            // Una línea; si no cabe (pantallas estrechas, frases largas), con letra más pequeña antes que recortada.
-            const std::string desc = logros::description(lang_, id);
-            int size = S(27);
-            for (float w; size > S(20) && (w = text_.measure(desc, size)) > 0 && w + 2 > title_max_w();) size--;
-            desc_masks_[id] = text_.render(desc, size, false, 0, title_max_w());
-            card_titles_[id] = text_.render(titles_[id], S(34), false, 0, S(kCardW) - S(170));
+            // Una línea cada uno; si no cabe (pantallas estrechas, idiomas largos), con letra más pequeña antes que
+            // recortada.
+            title_masks_[id] = text_.fit(titles_[id], S(36), S(26), false, 0, title_max_w());
+            desc_masks_[id] = text_.fit(logros::description(lang_, id), S(27), S(20), false, 0, title_max_w());
+            card_titles_[id] = text_.fit(titles_[id], S(34), S(24), false, 0, S(kCardW) - S(170));
         }
         hidden_mask_ = text_.render("????", S(36), false, 0.1f, title_max_w());
+        hidden_desc_ = text_.render("???????", S(27), false, 0.1f, title_max_w());
         header_ = text_.render(str().title, S(58), false, 0.12f, X(kListW));
-        button_label_ = text_.render(str().title, S(26), false, 0.12f, S(kButtonW) - S(60));
-        card_label_ = text_.render(str().unlocked, S(22), true, 0.1f, S(kCardW) - S(170));
+        button_label_ = text_.fit(str().title, S(26), S(16), false, 0.12f, S(kButtonW) - S(60));
+        card_label_ = text_.fit(str().unlocked, S(22), S(16), true, 0.1f, S(kCardW) - S(170));
         locked_ = text_.render(str().locked, S(24), false, 0, X(kListW));
         reveal_ = text_.render(str().reveal, S(24), false, 0, X(kListW));
         got_ = text_.render(str().got, S(24), false, 0, X(kListW));
-        back_ = text_.render(str().back, S(28), false, 0.1f, X(kBackW));
+        // La leyenda de botones con las palabras del juego (si no se pudieran leer, en inglés).
+        std::string words[3];
+        if (!logros::load_button_help(romfs, lang_, words, &error)) {
+            NVN_LOG("logros: sin la leyenda de botones del juego (%s)\n", error.c_str());
+            words[0] = "Select", words[1] = "Confirm", words[2] = "Back";
+        }
+        for (int k = 0; k < 3; k++) legend_[k] = text_.render(words[k], S(31), false, 0, X(600));
+        letter_a_ = text_.render("A", S(21), true, 0, X(100));
+        letter_b_ = text_.render("B", S(21), true, 0, X(100));
+        // El texto de ayuda, hasta donde empieza la leyenda (con margen).
+        int legend_w = X(42 + 7 + 30 + 11 + 30 + 11 + 32 + 32);
+        for (const Mask& m : legend_) legend_w += m.w;
+        help_ = text_.fit(str().help, S(31), S(22), false, 0, std::max(S(100), X(1817 - 121 - 40) - legend_w));
         digits_.clear();
         for (const char* d : {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "/", ":", " "})
             digits_.push_back(text_.render(d, S(24), false, 0, X(200)));
@@ -487,7 +653,7 @@ private:
     void publish_button() {
         auto img = std::make_shared<Image>();
         const int w = S(kButtonW), h = S(kButtonH);
-        img->init(w, h, kTab);
+        img->init(w, h, kButtonFill);
         // Como las pestañas: un cuadro oscuro con un dibujo claro a la izquierda y el nombre en oscuro.
         const int box = h - S(14), bx = S(8), by = (h - box) / 2;
         img->rect(bx, by, box, box, kInk);
@@ -523,12 +689,130 @@ private:
         g.out.card_version++;
     }
 
+    // El fondo de la pantalla, como el de los menús del juego (ver kBgCell): retícula con su degradado, barras de la
+    // lista y los dos bordes.
+    void build_background() {
+        Image& b = background_;
+        b.init(w_, h_, kBack);
+        // ¿Línea de la retícula? (distancia al centro de la línea más cercana, en px de 1080p)
+        auto on_line = [](float v, float centre) {
+            const float m = std::fmod(v + 0.5f - centre + 10 * kGridPeriod, kGridPeriod);
+            return std::min(m, kGridPeriod - m) < kGridHalfLine;
+        };
+        // La malla interpolada (bilineal entre los nodos, cada 120 px).
+        auto mesh = [](const Rgb (&g)[kBgRows][kBgCols], float x, float y, int k) {
+            const float fx = std::clamp(x / 120.0f, 0.0f, kBgCols - 1.0f);
+            const float fy = std::clamp(y / 120.0f, 0.0f, kBgRows - 1.0f);
+            const int i = std::min(static_cast<int>(fx), kBgCols - 2), j = std::min(static_cast<int>(fy), kBgRows - 2);
+            const float u = fx - i, v = fy - j;
+            auto c = [&](int jj, int ii) { const Rgb& p = g[jj][ii]; return float(k == 0 ? p.r : k == 1 ? p.g : p.b); };
+            return (c(j, i) * (1 - u) + c(j, i + 1) * u) * (1 - v) + (c(j + 1, i) * (1 - u) + c(j + 1, i + 1) * u) * v;
+        };
+        std::vector<uint8_t> col(w_), row(h_);
+        for (int x = 0; x < w_; x++) col[x] = on_line((x + 0.5f) / sx_ - 0.5f, kGridLineX);
+        for (int y = 0; y < h_; y++) row[y] = on_line((y + 0.5f) / sy_ - 0.5f, kGridLineY);
+        for (int y = 0; y < h_; y++) {
+            const float by = (y + 0.5f) / sy_;
+            for (int x = 0; x < w_; x++) {
+                const float bx = (x + 0.5f) / sx_;
+                const auto& g = (col[x] || row[y]) ? kBgLine : kBgCell;
+                uint8_t* p = &b.px[(size_t(y) * w_ + x) * 4];
+                for (int k = 0; k < 3; k++) p[k] = static_cast<uint8_t>(std::lround(mesh(g, bx, by, k)));
+            }
+        }
+        // El dibujo (rectas y arcos), en coordenadas de 1080p.
+        for (int y = 0; y < h_; y++) {
+            const float by = (y + 0.5f) / sy_;
+            for (int x = 0; x < w_; x++) {
+                const float bx = (x + 0.5f) / sx_;
+                float f = 1;
+                for (const BgLine& l : kBgLines) {
+                    if (by < l.y0 || by > l.y1) continue;
+                    const float d = std::abs(bx - by - l.c) * 0.70710678f;
+                    if (d < kStrokeHalf) f *= 1 - kStrokeDark * std::min(1.0f, kStrokeHalf - d);
+                }
+                for (const BgArc& a : kBgArcs) {
+                    const float d = std::abs(std::hypot(bx - a.cx, by - a.cy) - a.r);
+                    if (d < kStrokeHalf) f *= 1 - kStrokeDark * std::min(1.0f, kStrokeHalf - d);
+                }
+                if (f < 1) b.mul(x, y, 1, 1, f);
+            }
+        }
+        draw_help_bar(b);
+        b.shade(X(60), Y(kListY), X(17), Y(kListBottom - kListY), kListBarShade);  // x 60..76
+        b.shade(X(83), Y(kListY), std::max(1, X(3)), Y(kListBottom - kListY), kListBarShade);  // x 83..85
+        draw_border(b, kBorderTopY);
+        draw_border(b, kBorderBottomY);
+    }
+    // La barra de ayuda de los menús del juego (ver kBarMulA), con su texto y la leyenda de botones.
+    void draw_help_bar(Image& b) {
+        const int x0 = X(60), x1 = X(1855), y0 = Y(912), y1 = Y(990);
+        b.affine(x0, y0, x1 - x0, y1 - y0, kBarMulA, kBarAddB);
+        b.rect(X(62), y0, std::max(1, X(14)), y1 - y0, kBarStub);
+        b.rect(X(83), y0, std::max(1, X(4)), y1 - y0, kBarStub);
+        for (int k = 0; k < 5; k++) {
+            b.mul(x0, Y(990 + k), x1 + X(5) - x0, std::max(1, Y(991 + k) - Y(990 + k)), kBarShadowBelow[k]);
+            b.mul(X(1855 + k), Y(914), std::max(1, X(1856 + k) - X(1855 + k)), Y(995) - Y(914), kBarEdgeRight[k]);
+        }
+        b.rect(X(1827), Y(966), std::max(1, X(16)), std::max(1, Y(16)), kBarStub);
+        if (!help_.a.empty()) blend(b, help_, X(121), Y(961) - help_.baseline, kInk);
+        // La leyenda, de derecha a izquierda: «(B) Atrás» termina en x 1817; icono, 11 px (7 tras el del stick), texto; 32
+        // px entre una y otra.
+        const float s = s_;
+        int x = X(1817);
+        for (int k = 2; k >= 0; k--) {
+            const Mask& word = legend_[k];
+            x -= word.w;
+            if (!word.a.empty()) blend(b, word, x, Y(962) - word.baseline, kInk);
+            const int icon_w = S(k == 0 ? 42 : 30);
+            x -= S(k == 0 ? 7 : 11) + icon_w;
+            const float cx = x + icon_w / 2.0f;
+            if (k == 0) {
+                // El stick L: disco con la «L», un anillo más grueso abajo y dos arcos a los lados.
+                const float cy = 947.5f * sy_, ccx = cx - 0.5f * s;
+                b.cover(ccx - 24 * s, cy - 24 * s, ccx + 24 * s, cy + 24 * s, kInk, [&](float px, float py) {
+                    const float dx = (px - ccx) / s, dy = (py - cy) / s;
+                    if (dx * dx + dy * dy < 10.0f * 10.0f) return true;
+                    const float ro = std::hypot(dx, dy - 1.25f), ri = std::hypot(dx, dy + 0.5f);
+                    if (ro < 16.25f && ri > 12.5f) return true;
+                    const float ra = std::hypot(dx, dy - 1.5f);
+                    return ra > 20.5f && ra < 22.5f && std::abs(dy - 1.5f) < std::abs(dx) * 1.1918f;  // ±50°
+                });
+                b.cover(ccx - 3 * s, cy - 6.5f * s, ccx + 4.2f * s, cy + 5.5f * s, kGlyphLetter, [&](float px, float py) {
+                    const float dx = (px - ccx) / s, dy = (py - cy) / s;
+                    return (dx >= -2.9f && dx <= 0 && dy >= -6.5f && dy <= 5.5f) || (dx >= -2.9f && dx <= 4.2f && dy >= 3.1f && dy <= 5.5f);
+                });
+            } else {
+                const float cy = 950 * sy_;
+                b.dot(cx, cy, 15 * s, 15 * s, kInk);
+                const Mask& letter = k == 1 ? letter_a_ : letter_b_;
+                if (!letter.a.empty()) blend(b, letter, int(std::lround(cx - letter.w / 2.0f)), int(std::lround(cy + 0.71f * S(21) / 2)) - letter.baseline, kGlyphLetter);
+            }
+            if (k == 2) b.back_x0 = static_cast<int>(x / sx_);  // viaja con la imagen: el toque usa la que se ve
+            x -= S(32);
+        }
+    }
+    // Un borde a la altura y (1080p): línea de lado a lado; cada 76,8 px una pestañita (x 66..78) y tres puntos.
+    void draw_border(Image& b, int y) {
+        const Rgb rows[] = {kBorderLight, kBorderMid, kBorderDark, kBorderDark, kBorderLow};
+        for (int k = 0; k < 5; k++) b.rect(0, Y(y) + static_cast<int>(std::lround(k * sy_)), w_, std::max(1, Y(1)), rows[k]);
+        for (float x0 = 66; x0 < kBaseW; x0 += 76.8f) {
+            b.rect(static_cast<int>(std::lround(x0 * sx_)), Y(y + 3), X(12), Y(5), kBorderDark);
+            const float r = 3.5f * s_;
+            for (const auto& [dx, dy] : {std::pair{36.7f, 13.0f}, {52.3f, 13.0f}, {44.5f, 25.0f}})
+                b.dot((x0 + dx) * sx_, (y + dy) * sy_, r, r, kBorderInk);
+        }
+    }
+
     void publish_screen(int scroll, uint64_t reveal, int selected) {
-        auto img = std::make_shared<Image>();
-        img->init(w_, h_, kBack);
+        auto img = std::make_shared<Image>(background_);
         Image& d = *img;
         // Cabecera: el nombre grande a la izquierda (como «MAPA» o «SISTEMA») y el contador a la derecha.
-        if (!header_.a.empty()) blend(d, header_, X(60), Y(60), kInk);
+        if (!header_.a.empty()) {
+            const int o = static_cast<int>(std::lround(kTitleShadowOffset * s_));
+            shade_mask(d, header_, X(60) + o, Y(60) + o, kTitleShadowMul);
+            blend(d, header_, X(60), Y(60), kInk);
+        }
         const std::string count = std::to_string(logros::unlocked_count()) + " / " + std::to_string(kIds);
         {
             int width = 0;
@@ -538,41 +822,64 @@ private:
             }
             draw_digits(d, count, X(kListX + kListW) - width, Y(118), kInk, true);
         }
-        d.rect(X(60), Y(140), X(1800), std::max(1, Y(2)), kLine);
         // La lista, recortada a su zona.
         const int clip0 = Y(kListY), clip1 = Y(kListBottom);
         for (int id = 0; id < kIds; id++) {
-            const int top = kListY + id * kRowPitch - scroll;
-            if (top + kRowH <= kListY || top >= kListBottom) continue;
+            const int top = kListY + kListPad + id * kRowPitch - scroll;
+            if (top + kRowH + kRowGap <= kListY || top - kRowGap >= kListBottom) continue;  // con sus reglas
             const int y = Y(top);
             const int64_t at = logros::unlocked_at(id);
             const bool shown = at || (reveal >> id & 1);
             const bool on = id == selected;
             const Rgb ink = on ? (at ? kTextOn : kTextOnDim) : (at ? kInk : kInkDim), dim = on ? kTextOnDim : kInkDim;
-            // Fondo de la fila; la elegida con sus líneas arriba y abajo (en el hueco entre filas) y la flecha.
-            for (int yy = std::max(y, clip0); yy < std::min(y + Y(kRowH), clip1); yy++)
-                d.rect(X(kListX), yy, X(kListW), 1, on ? kRowOn : kRowOff);
+            // Fondo de la fila (oscurece lo de debajo); la elegida con su sombra, sus reglas arriba y abajo (en el hueco
+            // entre filas) y la flecha.
+            const int rx0 = X(kListX), rx1 = X(kListX + kListW), ry1 = y + Y(kRowH);
+            auto mul_rows = [&](int x0, int x1, int ya, int yb, const float* f) {
+                const int a = std::max(ya, clip0), b = std::min(yb, clip1);
+                if (b > a) d.mul(x0, a, x1 - x0, b - a, f);
+            };
+            mul_rows(rx0, rx1, y, ry1, on ? kRowOnMul : kRowOffMul);
             if (on) {
-                const int t = std::max(1, Y(2));
-                for (int ly : {y - Y(5), y + Y(kRowH) + Y(3)})
-                    if (ly >= clip0 && ly + t <= clip1) d.rect(X(kListX), ly, X(kListW), t, kRowOn);
-                // La flecha de los menús: un rombo y dos puntos («◆:»), centrada en la fila.
-                const int cy = y + Y(kRowH) / 2, cx = X(84), hw = S(18), hh = S(9);
-                for (int dy = -hh; dy <= hh; dy++) {
-                    const int half = hw * (hh - std::abs(dy)) / hh;
-                    if (cy + dy >= clip0 && cy + dy < clip1) d.rect(cx - half, cy + dy, 2 * half + 1, 1, kRowOn);
+                for (int k = 0; k < 7; k++) {
+                    const float f[3] = {kShadowRight[k], kShadowRight[k], kShadowRight[k]};
+                    mul_rows(rx1 + X(k), rx1 + X(k + 1), y + Y(3), ry1 + Y(5), f);
                 }
-                const int dot = std::max(2, S(4));
-                for (int oy : {-S(7), S(7) - dot})
-                    if (cy + oy >= clip0 && cy + oy + dot <= clip1) d.rect(cx + hw + S(5), cy + oy, dot, dot, kRowOn);
+                for (int k = 0; k < 5; k++) {
+                    const float f[3] = {kShadowBelow[k], kShadowBelow[k], kShadowBelow[k]};
+                    mul_rows(rx0 + X(3), rx1, ry1 + Y(k), ry1 + Y(k + 1), f);
+                }
+                for (int k = 0; k < 3; k++) {
+                    const float f[3] = {kRule[k], kRule[k], kRule[k]};
+                    mul_rows(rx0, rx1, y - Y(8 - k), y - Y(7 - k), f);
+                    mul_rows(rx0, rx1, ry1 + Y(6 + k), ry1 + Y(7 + k), f);
+                }
+                // El cursor de los menús del juego: una plumilla (punta izquierda en x 67, derecha en 106, ±8 de alto en
+                // x 79,5) con un agujero claro en x 77 y dos puntos a la derecha (x 104, ±12), centrada en la fila.
+                const float cy = y + Y(kRowH) / 2.0f, hh = 8 * sy_;
+                const float left = 67 * sx_, mid = 79.5f * sx_, right = 106 * sx_;
+                for (int yy = int(std::floor(cy - hh)); yy <= int(std::ceil(cy + hh)); yy++) {
+                    if (yy < clip0 || yy >= clip1) continue;
+                    const float t = std::abs(yy + 0.5f - cy) / hh;
+                    if (t >= 1) continue;
+                    const float xl = left + (mid - left) * t, xr = right - (right - mid) * t;
+                    for (int xx = int(std::floor(xl)); xx <= int(std::ceil(xr)); xx++) {
+                        const float cover = std::min({xx + 1 - xl, xr - xx, 1.0f, (1 - t) * hh});
+                        d.mix(xx, yy, kCursor, cover);
+                    }
+                }
+                d.dot(77 * sx_, cy, 2 * s_, 2 * s_, kCursorHole, clip0, clip1);
+                for (float oy : {-12.0f, 12.0f}) d.dot(104 * sx_, cy + oy * sy_, 3.2f * sx_, 2.2f * sy_, kCursor, clip0, clip1);
             }
             const int icon = S(kListIcon), iy = y + (Y(kRowH) - icon) / 2;
             draw_icon(d, icon_list_[at ? id : kIds], X(kListX), iy, icon, !at, clip0, clip1);
             const int tx = row_text_x();
             const Mask& title = shown ? title_masks_[id] : hidden_mask_;
             if (!title.a.empty()) blend(d, title, tx, y + Y(kTitleY), ink, clip0, clip1);
-            // La descripción, con la misma regla que el título (la de uno sin conseguir puede destripar la historia).
-            if (shown && !desc_masks_[id].a.empty()) blend(d, desc_masks_[id], tx, y + Y(kDescY), dim, clip0, clip1);
+            // La descripción, solo de los conseguidos: la de uno sin conseguir puede destripar la historia, y revelarlo
+            // (A o un toque) enseña solo su título; en su lugar, «???????».
+            const Mask& desc = at ? desc_masks_[id] : hidden_desc_;
+            if (!desc.a.empty()) blend(d, desc, tx, y + Y(kDescY), dim, clip0, clip1);
             const int line2 = y + Y(kLine2Y);
             if (at) {
                 int x = tx;
@@ -586,19 +893,13 @@ private:
             draw_digits(d, std::to_string(id + 1), X(kListX + kListW) - S(70), y + Y(kRowH / 2 + 8), dim, false, clip0, clip1);
         }
         // Barra de desplazamiento.
-        const int content = kIds * kRowPitch - kRowGap, view = kListBottom - kListY;
+        const int content = kIds * kRowPitch - kRowGap + 2 * kListPad, view = kListBottom - kListY;
         if (content > view) {
             const int bar_h = std::max(Y(40), Y(view) * view / content);
             const int bar_y = Y(kListY) + (Y(view) - bar_h) * scroll / (content - view);
             d.rect(X(kListX + kListW + 18), Y(kListY), std::max(1, X(4)), Y(view), kLine);
             d.rect(X(kListX + kListW + 14), bar_y, std::max(2, X(12)), bar_h, kInk);
         }
-        // Barra de ayuda abajo, como la de los menús, con «ATRÁS» táctil a la derecha.
-        d.rect(X(40), Y(kBarY), X(1840), Y(kBarH), kTab);
-        d.rect(X(40), Y(kBarY), std::max(2, X(8)), Y(kBarH), kInk);
-        const int bx = X(40 + 1840) - X(kBackW);
-        d.rect(bx, Y(kBarY), X(kBackW), Y(kBarH), kInk);
-        if (!back_.a.empty()) blend(d, back_, bx + (X(kBackW) - back_.w) / 2, Y(kBarY) + (Y(kBarH) - back_.h) / 2, kBack);
         std::lock_guard lock(g.m);
         g.out.screen = img;
         g.out.screen_version++;
@@ -607,11 +908,13 @@ private:
     Text text_;
     int lang_ = -1, w_ = 0, h_ = 0;
     float sx_ = 1, sy_ = 1, s_ = 1;
+    Image background_;
     std::vector<std::string> titles_;
     std::vector<std::vector<uint8_t>> raw_icons_;
     std::vector<Image> icon_list_, icon_card_;
     std::vector<Mask> title_masks_, desc_masks_, card_titles_, digits_, big_digits_;
-    Mask hidden_mask_, header_, button_label_, card_label_, locked_, reveal_, got_, back_;
+    Mask hidden_mask_, hidden_desc_, header_, button_label_, card_label_, locked_, reveal_, got_, help_;
+    Mask legend_[3], letter_a_, letter_b_;
 };
 
 void start_worker() {
@@ -758,6 +1061,7 @@ struct Ui {
     bool touch_on_button = false, touch_dragging = false;
     uint64_t last_buttons = 0;
     int64_t repeat_at = 0;
+    int last_dir = 0;  // la dirección del último frame (cruceta o stick): un cambio es una pulsación nueva
     uint32_t back_seen = 0, cancel_seen = 0;
     bool counters_seen = false;
     // El aviso en pantalla.
@@ -767,14 +1071,15 @@ struct Ui {
     bool button_drawn = false;
     VkExtent2D button_extent{};
     GpuImage button, screen, card;
+    int back_x0 = 1690;  // el de la pantalla que se está viendo (Image::back_x0)
     bool bgra_warned = false;
 } ui;
 
-int max_scroll() { return std::max(0, kIds * kRowPitch - kRowGap - (kListBottom - kListY)); }
+int max_scroll() { return std::max(0, kIds * kRowPitch - kRowGap + 2 * kListPad - (kListBottom - kListY)); }
 
 // Desplaza lo justo para que la fila elegida se vea entera (con sitio para sus líneas).
 void show_selected() {
-    const int top = ui.selected * kRowPitch, bottom = top + kRowH, view = kListBottom - kListY;
+    const int top = kListPad + ui.selected * kRowPitch, bottom = top + kRowH, view = kListBottom - kListY;
     if (top - kRowGap < ui.scroll) ui.scroll = top - kRowGap;
     if (bottom + kRowGap > ui.scroll + view) ui.scroll = bottom + kRowGap - view;
     ui.scroll = std::clamp(ui.scroll, 0, max_scroll());
@@ -815,6 +1120,13 @@ void open_screen() {
     ui.screen_open = true;
     logros::request_sound(logros::kSoundDecide, ui.cancel_seen);
     ui.last_buttons = in->buttons.load();  // lo que ya estaba pulsado no cuenta como pulsación nueva
+    {  // y la dirección que ya se tenía (cruceta o stick), tampoco
+        const uint64_t b = ui.last_buttons;
+        const int ly = in->sticks[1].load();
+        ui.last_dir = (b & (1ull << 13)) || ly > 20000 ? -1 : (b & (1ull << 15)) || ly < -20000 ? 1 : 0;
+        // Con una dirección ya activa no se mueve hasta soltarla (al soltar, repeat_at vuelve a 0).
+        ui.repeat_at = ui.last_dir ? INT64_MAX : 0;
+    }
     ui.back_seen = in->hud_back.load();
     NVN_LOG("logros: pantalla abierta\n");
 }
@@ -861,14 +1173,18 @@ void gamepad(int64_t now) {
             constexpr uint64_t kA = 1ull << 0, kB = 1ull << 1, kUp = 1ull << 13, kDown = 1ull << 15;
             const uint64_t pressed = buttons & ~ui.last_buttons;
             const int dir = (buttons & kUp) || ly > 20000 ? -1 : (buttons & kDown) || ly < -20000 ? 1 : 0;
+            // Pulsación nueva: botón de la cruceta recién pulsado o el stick que entra en una dirección (antes, el stick
+            // repetía a los 110 ms y un toque normal bajaba dos filas).
+            const bool fresh = (pressed & (kUp | kDown)) || dir != ui.last_dir;
+            ui.last_dir = dir;
             if (pressed & kB || back != ui.back_seen) {
                 close_screen(true);
             } else if (pressed & kA) {
                 toggle_reveal(ui.selected);
-            } else if (dir && ((pressed & (kUp | kDown)) || now >= ui.repeat_at)) {
+            } else if (dir && ui.repeat_at != INT64_MAX && (fresh || now >= ui.repeat_at)) {  // MAX: bloqueado hasta soltar
                 select_row(ui.selected + dir);
                 show_selected();
-                ui.repeat_at = now + ((pressed & (kUp | kDown)) ? 350'000'000 : 110'000'000);
+                ui.repeat_at = now + (fresh ? 350'000'000 : 110'000'000);
             } else if (!dir) {
                 ui.repeat_at = 0;
             }
@@ -898,13 +1214,13 @@ bool touch(uint32_t serial, uint32_t state, int sx, int sy, int x, int y, VkExte
             if (ui.touch_dragging)
                 ui.scroll = std::clamp(ui.drag_from_scroll - static_cast<int>(dy / scale_y), 0, max_scroll());
         } else if (state == 0 && !ui.touch_dragging) {  // un toque
-            const int bar_x = 40 + 1840 - kBackW;
-            if (inside(x, y, e, bar_x, kBarY, kBackW, kBarH)) {
+            const int bar_x = std::clamp(ui.back_x0, 1000, 1800);
+            if (inside(x, y, e, bar_x, kBarY, 1855 - bar_x, kBarH)) {
                 close_screen(true);
             } else if (inside(x, y, e, kListX, kListY, kListW, kListBottom - kListY)) {
-                const int list_y = static_cast<int>(y / scale_y) - kListY + ui.scroll;
+                const int list_y = static_cast<int>(y / scale_y) - kListY - kListPad + ui.scroll;
                 const int id = list_y / kRowPitch;
-                if (id >= 0 && id < kIds && list_y % kRowPitch < kRowH) {  // la elige y, si no está conseguido, enseña su título
+                if (list_y >= 0 && id >= 0 && id < kIds && list_y % kRowPitch < kRowH) {  // la elige y, si no está conseguido, enseña su título
                     // Otra fila: suena el cursor (y su título se enseña en silencio); la misma: suena confirmar.
                     const bool moved = select_row(id);
                     toggle_reveal(id, !moved);
@@ -966,7 +1282,9 @@ void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, int bgra, int
     // La pantalla, solo cuando la compuesta es la de este tamaño.
     if (ui.screen_open && out.screen && out.screen->w == int(extent.width) && out.screen->h == int(extent.height)) {
         ui.screen.update(out.screen, out.screen_version);
-        if (ui.screen.ready() && ui.screen.width() == int(extent.width)) copy(ui.screen, 0, 0);
+        if (ui.screen.ready() && ui.screen.width() == int(extent.width) && copy(ui.screen, 0, 0) &&
+            ui.screen.version() == out.screen_version && out.screen->back_x0 >= 0)
+            ui.back_x0 = out.screen->back_x0;
     }
     // El botón: con el menú de pausa, sin la pantalla ni el panel de ajustes.
     if (menu == 1 && !ui.screen_open && !panel_open && out.button) {

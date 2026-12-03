@@ -237,17 +237,17 @@ void append_utf8(std::string* s, uint32_t c) {
     }
 }
 
-// Texto de los eventos "CORE_ACHIEVEMENT_HELP_NN" de un MCD: NN -> líneas.
-std::map<int, std::vector<std::u16string>> mcd_help(const Bytes& d) {
+// Texto de los eventos "<key>NN" de un MCD (key, p. ej., "CORE_ACHIEVEMENT_HELP_"): NN -> líneas.
+std::map<int, std::vector<std::u16string>> mcd_help(const Bytes& d, const char* key = "CORE_ACHIEVEMENT_HELP_") {
     std::map<int, std::vector<std::u16string>> out;
     const uint32_t mo = le32(d, 0), so = le32(d, 8), sc = le32(d, 12), eo = le32(d, 32), ec = le32(d, 36);
-    const char kKey[] = "CORE_ACHIEVEMENT_HELP_";
+    const size_t key_len = strlen(key);
     for (uint32_t e = 0; e < ec && e < 100000; e++) {
         const size_t at = size_t{eo} + 40 * e;
         if (at + 40 > d.size()) break;
         const char* name = reinterpret_cast<const char*>(d.data() + at + 8);
-        if (strncmp(name, kKey, sizeof kKey - 1) != 0) continue;
-        const int nn = atoi(name + sizeof kKey - 1);
+        if (strncmp(name, key, key_len) != 0) continue;
+        const int nn = atoi(name + key_len);
         const uint32_t msg = le32(d, at + 4);
         const uint32_t po = le32(d, mo + 16 * msg), pc = le32(d, mo + 16 * msg + 4);
         std::vector<std::u16string> lines;
@@ -281,29 +281,40 @@ const char* language_suffix(int language) {
     return language >= 0 && language < kLanguages ? kSuffix[language] : nullptr;
 }
 
-bool load_titles(const std::string& romfs, int language, std::vector<std::string>* titles, std::string* error) {
-    const char* suffix = language_suffix(language);
-    if (!suffix) return *error = "idioma " + std::to_string(language), false;
-    Bytes dat, mcd;
-    if (!cpk_file(romfs + "/data009.cpk", std::string("ui_core") + suffix + ".dat", &dat, error)) return false;
-    if (!dat_file(dat, "messcore.mcd", &mcd)) return *error = "messcore.mcd", false;
+namespace {
+
+// Los títulos de un MCD (CORE_ACHIEVEMENT_HELP_NN = "<etiqueta>\n<título en una o más líneas>") en titles[id], solo
+// en los que aún estén vacíos. Las líneas del título se unen (con espacio entre letras latinas; sin él en japonés,
+// chino y coreano); se quitan las comillas que lo rodean (「」 o “”); 0x80, que el juego dibuja como «…», pasa a U+2026.
+int fill_titles(const Bytes& mcd, std::vector<std::string>* titles) {
     const auto help = mcd_help(mcd);
-    titles->assign(kCount, std::string());
     int found = 0;
     for (int id = 0; id < kCount; id++) {
+        if (!(*titles)[id].empty()) continue;
         auto it = help.find(id + 1);
         if (it == help.end() || it->second.empty()) continue;
-        std::u16string t = it->second.back();  // la última línea es el título; la primera, la etiqueta "Descripción:"
-        while (!t.empty() && t.back() == u' ') t.pop_back();
-        while (!t.empty() && t.front() == u' ') t.erase(0, 1);
-        if (t.size() >= 2 && t.front() == u'「' && t.back() == u'」') t = t.substr(1, t.size() - 2);  // 「」
+        const std::vector<std::u16string>& lines = it->second;
+        std::u16string t;
+        for (size_t l = lines.size() > 1 ? 1 : 0; l < lines.size(); l++) {
+            std::u16string line = lines[l];
+            while (!line.empty() && line.back() == u' ') line.pop_back();
+            while (!line.empty() && line.front() == u' ') line.erase(0, 1);
+            if (line.empty()) continue;
+            if (!t.empty() && t.back() < 0x2e80 && line.front() < 0x2e80) t += u' ';
+            t += line;
+        }
+        for (char16_t& c : t)
+            if (c == 0x80) c = 0x2026;
+        if (t.size() >= 2 && ((t.front() == u'「' && t.back() == u'」') || (t.front() == u'“' && t.back() == u'”')))
+            t = t.substr(1, t.size() - 2);
+        // Solo el plano básico: el texto va a NewStringUTF (UTF-8 modificado), donde un carácter de 4 bytes no vale.
+        // Ningún título del juego sale de él; un par sustituto (o uno suelto) se cambia por U+FFFD.
         std::string s;
         for (size_t k = 0; k < t.size(); k++) {
-            uint32_t c = t[k];
-            if (c >= 0xd800 && c < 0xdc00 && k + 1 < t.size()) c = 0x10000 + ((c - 0xd800) << 10) + (t[++k] - 0xdc00);
-            if (c >= 0x10000) {
-                s += static_cast<char>(0xf0 | c >> 18), s += static_cast<char>(0x80 | ((c >> 12) & 0x3f)),
-                    s += static_cast<char>(0x80 | ((c >> 6) & 0x3f)), s += static_cast<char>(0x80 | (c & 0x3f));
+            const uint32_t c = t[k];
+            if (c >= 0xd800 && c < 0xe000) {
+                if (c < 0xdc00 && k + 1 < t.size() && t[k + 1] >= 0xdc00 && t[k + 1] < 0xe000) k++;
+                append_utf8(&s, 0xfffd);
             } else {
                 append_utf8(&s, c);
             }
@@ -311,7 +322,59 @@ bool load_titles(const std::string& romfs, int language, std::vector<std::string
         (*titles)[id] = s;
         found += !s.empty();
     }
-    if (!found) return *error = "sin títulos de logros", false;
+    return found;
+}
+
+}  // namespace
+
+// Los títulos están en ui_core_2<sufijo>.dat -> messcore_2.mcd en los 11 idiomas; ui_core<sufijo>.dat -> messcore.mcd
+// los trae en casi todos menos en chino (allí solo «实绩NN»): se usa solo para lo que falte en el primero.
+bool load_titles(const std::string& romfs, int language, std::vector<std::string>* titles, std::string* error) {
+    const char* suffix = language_suffix(language);
+    if (!suffix) return *error = "idioma " + std::to_string(language), false;
+    titles->assign(kCount, std::string());
+    int found = 0;
+    std::string errors;
+    const struct {
+        const char* dat;
+        const char* mcd;
+    } kSources[] = {{"ui_core_2", "messcore_2.mcd"}, {"ui_core", "messcore.mcd"}};
+    for (const auto& src : kSources) {
+        if (found == kCount) break;
+        Bytes dat, mcd;
+        std::string e;
+        if (!cpk_file(romfs + "/data009.cpk", std::string(src.dat) + suffix + ".dat", &dat, &e)) {
+            errors += (errors.empty() ? "" : "; ") + e;
+            continue;
+        }
+        if (!dat_file(dat, src.mcd, &mcd)) {
+            errors += (errors.empty() ? "" : "; ") + std::string(src.mcd);
+            continue;
+        }
+        found += fill_titles(mcd, titles);
+    }
+    if (!found) return *error = "sin títulos de logros" + (errors.empty() ? "" : " (" + errors + ")"), false;
+    return true;
+}
+
+// Las palabras de la leyenda de botones de los menús del juego: CORE_BTN_HELP_01..03 de ui_core<sufijo>.dat ->
+// messcore.mcd («Seleccionar», «Confirmar», «Atrás»), presentes en los 11 idiomas.
+bool load_button_help(const std::string& romfs, int language, std::string words[3], std::string* error) {
+    const char* suffix = language_suffix(language);
+    if (!suffix) return *error = "idioma " + std::to_string(language), false;
+    Bytes dat, mcd;
+    if (!cpk_file(romfs + "/data009.cpk", std::string("ui_core") + suffix + ".dat", &dat, error)) return false;
+    if (!dat_file(dat, "messcore.mcd", &mcd)) return *error = "messcore.mcd", false;
+    const auto help = mcd_help(mcd, "CORE_BTN_HELP_");
+    for (int k = 0; k < 3; k++) {
+        words[k].clear();
+        const auto it = help.find(k + 1);
+        if (it == help.end() || it->second.empty()) return *error = "CORE_BTN_HELP_0" + std::to_string(k + 1), false;
+        for (char16_t c : it->second[0]) {
+            // Como en los títulos: sin sustitutos (NewStringUTF no admite UTF-8 de 4 bytes).
+            append_utf8(&words[k], (c >= 0xd800 && c <= 0xdfff) ? 0xfffd : (c == 0x80 ? 0x2026 : c));
+        }
+    }
     return true;
 }
 

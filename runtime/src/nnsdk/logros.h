@@ -7,8 +7,8 @@
 //
 // Además, un hilo lee cada 100 ms dos cosas del juego con process_vm_readv (no puede fallar con un SIGSEGV):
 //  - main+0x139c164: 1 con el menú de pausa abierto (lo escribe main+0x573fd4).
-//  - el idioma de los textos (0 japonés … 10 coreano, el orden del menú): main+0x1287e90, que solo se acepta si
-//    coincide con main+0x1916804 y está en 0..10.
+//  - el idioma de los textos: main+0x1287e90, que solo se acepta si coincide con main+0x1916804; se pasa del orden del
+//    juego (el de su tabla de sufijos) al del port (0 japonés … 10 coreano, el del menú): ver from_game_language.
 
 #include <atomic>
 #include <cstdint>
