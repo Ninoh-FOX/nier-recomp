@@ -42,8 +42,10 @@ constexpr int kButtonX = 1645, kButtonY = 144, kButtonW = 215, kButtonH = 48;  /
 // La tarjeta del aviso, centrada arriba.
 constexpr int kCardW = 780, kCardH = 128, kCardY = 36;
 constexpr int64_t kCardNs = 5'000'000'000, kCardSlideNs = 300'000'000;
-// La pantalla: cabecera, lista y barra de ayuda abajo (como la de los menús del juego).
-constexpr int kListX = 120, kListW = 1680, kListY = 170, kListBottom = 960, kRowH = 124, kRowGap = 8;
+// La pantalla: cabecera, lista y barra de ayuda abajo (como la de los menús del juego). Cada fila: título, descripción y
+// la línea de la fecha (o del estado), a estas alturas desde su borde de arriba.
+constexpr int kTitleY = 12, kDescY = 60, kLine2Y = 126;
+constexpr int kListX = 120, kListW = 1680, kListY = 170, kListBottom = 960, kRowH = 140, kRowGap = 8;
 constexpr int kRowPitch = kRowH + kRowGap;
 constexpr int kListIcon = kRowH;  // lado del icono en la lista: todo el alto de la fila (los del juego miden 256)
 constexpr int kBarY = 990, kBarH = 56;
@@ -73,17 +75,17 @@ struct Strings {
     const char *title, *unlocked, *got, *locked, *reveal, *back;
 };
 constexpr Strings kStrings[logros::kLanguages] = {
-    {"実績", "実績解除", "獲得:", "未獲得", "タップでタイトルを表示", "戻る"},
-    {"ACHIEVEMENTS", "ACHIEVEMENT UNLOCKED", "Unlocked:", "Locked", "Tap to show the title", "BACK"},
-    {"SUCCÈS", "SUCCÈS DÉBLOQUÉ", "Obtenu :", "Verrouillé", "Touchez pour voir le titre", "RETOUR"},
-    {"OBIETTIVI", "OBIETTIVO SBLOCCATO", "Ottenuto:", "Bloccato", "Tocca per vedere il titolo", "INDIETRO"},
-    {"ERFOLGE", "ERFOLG FREIGESCHALTET", "Erhalten:", "Gesperrt", "Tippen, um den Titel zu sehen", "ZURÜCK"},
-    {"LOGROS", "LOGRO DESBLOQUEADO", "Conseguido:", "Bloqueado", "Toca para ver el título", "ATRÁS"},
-    {"ДОСТИЖЕНИЯ", "ДОСТИЖЕНИЕ ПОЛУЧЕНО", "Получено:", "Не получено", "Коснитесь, чтобы увидеть название", "НАЗАД"},
-    {"PRESTATIES", "PRESTATIE BEHAALD", "Behaald:", "Vergrendeld", "Tik om de titel te zien", "TERUG"},
-    {"成就", "成就解锁", "获得：", "未解锁", "点击查看标题", "返回"},
-    {"成就", "成就解鎖", "獲得：", "未解鎖", "點擊查看標題", "返回"},
-    {"업적", "업적 달성", "획득:", "미달성", "눌러서 제목 보기", "뒤로"},
+    {"実績", "実績解除", "獲得:", "未獲得", "タップでタイトルと説明を表示", "戻る"},
+    {"ACHIEVEMENTS", "ACHIEVEMENT UNLOCKED", "Unlocked:", "Locked", "Tap to show the title and description", "BACK"},
+    {"SUCCÈS", "SUCCÈS DÉBLOQUÉ", "Obtenu :", "Verrouillé", "Touchez pour voir le titre et la description", "RETOUR"},
+    {"OBIETTIVI", "OBIETTIVO SBLOCCATO", "Ottenuto:", "Bloccato", "Tocca per vedere titolo e descrizione", "INDIETRO"},
+    {"ERFOLGE", "ERFOLG FREIGESCHALTET", "Erhalten:", "Gesperrt", "Tippen, um Titel und Beschreibung zu sehen", "ZURÜCK"},
+    {"LOGROS", "LOGRO DESBLOQUEADO", "Conseguido:", "Bloqueado", "Toca para ver el título y la descripción", "ATRÁS"},
+    {"ДОСТИЖЕНИЯ", "ДОСТИЖЕНИЕ ПОЛУЧЕНО", "Получено:", "Не получено", "Коснитесь, чтобы увидеть название и описание", "НАЗАД"},
+    {"PRESTATIES", "PRESTATIE BEHAALD", "Behaald:", "Vergrendeld", "Tik om titel en beschrijving te zien", "TERUG"},
+    {"成就", "成就解锁", "获得：", "未解锁", "点击查看标题和说明", "返回"},
+    {"成就", "成就解鎖", "獲得：", "未解鎖", "點擊查看標題和說明", "返回"},
+    {"업적", "업적 달성", "획득:", "미달성", "눌러서 제목과 설명 보기", "뒤로"},
 };
 
 // Idioma: el de los textos del juego; si aún no se sabe, español o inglés según el sistema.
@@ -232,6 +234,21 @@ public:
     ~Text() {
         if (env_) java_vm()->DetachCurrentThread();
     }
+    // Ancho en píxeles de un texto de una línea a ese tamaño (-1 si no se pudo medir).
+    float measure(const std::string& utf8, float size) {
+        float width = -1;
+        if (!env_ || utf8.empty() || env_->PushLocalFrame(8) != JNI_OK) return failed(), width;
+        jobject paint = env_->NewObject(paint_class_, paint_init_, 1 /* ANTI_ALIAS_FLAG */);
+        jstring s = env_->NewStringUTF(utf8.c_str());
+        if (!failed() && paint && s) {
+            env_->CallVoidMethod(paint, set_size_, size);
+            env_->CallObjectMethod(paint, set_typeface_, regular_);
+            width = env_->CallFloatMethod(paint, measure_, s);
+            if (failed()) width = -1;
+        }
+        env_->PopLocalFrame(nullptr);
+        return width;
+    }
     // La máscara de un texto de una línea: alto = ascenso + descenso; recortado a max_w.
     Mask render(const std::string& utf8, float size, bool bold, float spacing, int max_w) {
         Mask m;
@@ -289,6 +306,7 @@ private:
 class Text {
 public:
     bool init() { return false; }
+    float measure(const std::string&, float) { return -1; }
     Mask render(const std::string&, float, bool, float, int) { return {}; }
 };
 #endif
@@ -298,7 +316,7 @@ struct Request {
     int extent_w = 0, extent_h = 0;
     bool screen = false;  // la pantalla abierta: hay que componerla
     int scroll = 0;       // en píxeles de 1920x1080, desde el principio de la lista
-    uint64_t reveal = 0;  // los bloqueados cuyo título se enseña (bit por id)
+    uint64_t reveal = 0;  // los bloqueados cuyo título y descripción se enseñan (bit por id)
     int selected = 0;     // la fila elegida
     int card = -1;        // id del aviso que hay que preparar
 };
@@ -402,9 +420,15 @@ private:
         }
         // Textos ya rasterizados.
         title_masks_.assign(kIds, Mask{});
+        desc_masks_.assign(kIds, Mask{});
         card_titles_.assign(kIds, Mask{});
         for (int id = 0; id < kIds; id++) {
             title_masks_[id] = text_.render(titles_[id], S(36), false, 0, title_max_w());
+            // Una línea; si no cabe (pantallas estrechas, frases largas), con letra más pequeña antes que recortada.
+            const std::string desc = logros::description(lang_, id);
+            int size = S(27);
+            for (float w; size > S(20) && (w = text_.measure(desc, size)) > 0 && w + 2 > title_max_w();) size--;
+            desc_masks_[id] = text_.render(desc, size, false, 0, title_max_w());
             card_titles_[id] = text_.render(titles_[id], S(34), false, 0, S(kCardW) - S(170));
         }
         hidden_mask_ = text_.render("????", S(36), false, 0.1f, title_max_w());
@@ -546,8 +570,10 @@ private:
             draw_icon(d, icon_list_[at ? id : kIds], X(kListX), iy, icon, !at, clip0, clip1);
             const int tx = row_text_x();
             const Mask& title = shown ? title_masks_[id] : hidden_mask_;
-            if (!title.a.empty()) blend(d, title, tx, y + Y(18), ink, clip0, clip1);
-            const int line2 = y + Y(96);
+            if (!title.a.empty()) blend(d, title, tx, y + Y(kTitleY), ink, clip0, clip1);
+            // La descripción, con la misma regla que el título (la de uno sin conseguir puede destripar la historia).
+            if (shown && !desc_masks_[id].a.empty()) blend(d, desc_masks_[id], tx, y + Y(kDescY), dim, clip0, clip1);
+            const int line2 = y + Y(kLine2Y);
             if (at) {
                 int x = tx;
                 if (!got_.a.empty()) blend(d, got_, x, line2 - got_.baseline, dim, clip0, clip1), x += got_.w + S(8);
@@ -557,7 +583,7 @@ private:
                 if (!hint.a.empty()) blend(d, hint, tx, line2 - hint.baseline, dim, clip0, clip1);
             }
             // Número del logro a la derecha, pequeño.
-            draw_digits(d, std::to_string(id + 1), X(kListX + kListW) - S(70), y + Y(70), dim, false, clip0, clip1);
+            draw_digits(d, std::to_string(id + 1), X(kListX + kListW) - S(70), y + Y(kRowH / 2 + 8), dim, false, clip0, clip1);
         }
         // Barra de desplazamiento.
         const int content = kIds * kRowPitch - kRowGap, view = kListBottom - kListY;
@@ -584,7 +610,7 @@ private:
     std::vector<std::string> titles_;
     std::vector<std::vector<uint8_t>> raw_icons_;
     std::vector<Image> icon_list_, icon_card_;
-    std::vector<Mask> title_masks_, card_titles_, digits_, big_digits_;
+    std::vector<Mask> title_masks_, desc_masks_, card_titles_, digits_, big_digits_;
     Mask hidden_mask_, header_, button_label_, card_label_, locked_, reveal_, got_, back_;
 };
 
@@ -754,7 +780,7 @@ void show_selected() {
     ui.scroll = std::clamp(ui.scroll, 0, max_scroll());
 }
 
-// Enseña u oculta el título de un logro sin conseguir (sound: con el sonido de confirmar del menú).
+// Enseña u oculta el título y la descripción de un logro sin conseguir (sound: con el sonido de confirmar del menú).
 void toggle_reveal(int id, bool sound = true) {
     if (id < 0 || id >= kIds || logros::unlocked_at(id)) return;
     ui.reveal ^= 1ull << id;

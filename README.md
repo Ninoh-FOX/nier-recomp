@@ -7,7 +7,7 @@
 own ARM64 code runs directly on the device's CPU, while this project reimplements the parts of the console it talks to.
 
 > **Free, unofficial fan project.** Not affiliated with, endorsed or sponsored by the console maker or
-> Square Enix, PlatinumGames. All trademarks belong to their owners. This repository contains **no game code and no game assets**. To use
+> Square Enix, PlatinumGames. All trademarks belong to their owners. This repository contains **no game code and no game assets** (the only game text in it are the short achievement descriptions quoted from Steam, credited in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). To use
 > it you need a copy of the game that you bought, with its files extracted on your own console.
 
 > ## This is a fork
@@ -24,7 +24,12 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - Rumble, on the device's motor (game option, or the `sin_vibracion` file).
 > - Pausing with HOME really pauses; pressing Back twice closes the game.
 > - **Local achievements:** the game still carries the 47 achievements of its other editions, and its own unlock calls
->   are now recorded on the device, with a card that slides in (icon and title) when you earn one. See *Achievements*.
+>   are now recorded on the device, with a card that slides in (icon and title) when you earn one. The list shows each
+>   one's description in the 11 languages of the game. See *Achievements*.
+> - **The free DLC, enabled by default:** the Switch add-on *6C2P4A118680823* (2P/9P/P2 body replicas, YoRHa uniforms,
+>   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
+>   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
+>   copying anything. See *Options* (`sin_dlc`, read at start-up).
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -44,8 +49,11 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - If recreating the swapchain fails when coming back from the background, the screen can stay black.
 > - Achievements: only those earned from this version on are recorded; nothing is imported from older saves. If an old
 >   save already has a progress counter at its target, the achievement may be recorded when the game counts another
->   valid action and asks for the unlock again. The game files have no descriptions, only titles; one list for the
->   whole install, shared by every save slot.
+>   valid action and asks for the unlock again. One list for the whole install, shared by every save slot. The game files
+>   have no descriptions: they come with the port, taken from the official Steam texts (Japanese, English, French,
+>   Italian, German, Spanish, Korean, Simplified and Traditional Chinese); Russian and Dutch, which Steam does not have,
+>   are the port's own translations. Checked on a Retroid Pocket 5 in Spanish only. A description that does not fit in one
+>   line is drawn with a smaller font, down to a minimum (the longest Spanish one fitted at full size on the RP5).
 > - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
 >   option or `sin_vibracion`) has not been verified on the device.
 > - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
@@ -127,9 +135,10 @@ may stutter while its shaders are translated and compiled; they are cached for t
   or a few seconds without touching it hide it again.
 - **Achievements.** With the pause menu open, an **ACHIEVEMENTS** button appears under the *SYSTEM* tab (touch only, so
   it does not get in the way of the controls). It opens the list of the 47 achievements, with the game's own icons and
-  titles in the language chosen in the game's settings and the date of the ones you have; locked ones show `????` (tap
-  one to see its title, which may spoil the story). It looks like the game's own menus: move the highlighted row with the
-  D-pad or by tapping it, press A (or tap the highlighted row) to show a locked title, scroll with your finger; B, Back or
+  titles in the language chosen in the game's settings, a one-line description of what earns each one, and the date of
+  the ones you have; locked ones show `????` (tap one to see its title and description, which may spoil the story). It
+  looks like the game's own menus: move the highlighted row with the D-pad or by tapping it, press A (or tap the
+  highlighted row) to show or hide a locked one, scroll with your finger; B, Back or
   the on-screen *BACK* button close it, and the game does not see those presses. It plays the game's own menu sounds
   (cursor, confirm, cancel). Earned achievements are kept in `logros.bin` in the
   game folder (back it up together with your saves).
@@ -155,6 +164,7 @@ at start-up.
 | `sin_avisos_version` | Turns the update notices off: no request to GitHub (the same switch as in the settings panel). |
 | `con_barras_sistema` | Keeps Android's navigation and status bars on screen. By default the app hides them while the game runs (swipe in from an edge to bring them up for a moment). Read when the game window gets focus. |
 | `botones_xbox`, `botones_retro` | Force the face buttons to be read by position (`botones_xbox`) or by name (`botones_retro`) if a controller comes out swapped. |
+| `sin_dlc` | Do not report the free DLC (6C2P4A118680823) as installed: its key items stay out of the game. By default the port writes the DLC's flag file, generated by `tools/dlc_cpk.py` (6 KB), to `aoc_port/1/` in the game folder; if you put your own extracted add-on in `aoc/1/` (or point `rutas.txt` at it with `aoc 1=`), that one is used instead; that folder must hold `data500.cpk` at its root. Read at start-up. |
 | `registro` | Verbose log (line by line) plus a watchdog that prints the game's stack if it hangs. Slower: for debugging. |
 
 ## How it works
@@ -214,9 +224,35 @@ logros de sus otras versiones y ahora se registran en el aparato, con un aviso q
 menú de pausa abierto, el botón táctil **LOGROS** bajo la pestaña *SISTEMA* abre la lista, con el aspecto y los sonidos
 de los menús del juego (títulos en el idioma elegido en los ajustes del juego; la cruceta o un toque eligen la fila, A
 enseña el título de uno bloqueado; B, Atrás o *ATRÁS* la cierran). Se guardan en `logros.bin` en la carpeta del juego; solo cuentan los
-conseguidos desde esta versión y el juego no trae descripciones, solo títulos. La firma es distinta de la del original: hay
-que desinstalar antes de cambiar de una APK a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los
-límites conocidos están en la nota del principio.
+conseguidos desde esta versión. La firma es distinta de la del original: hay que desinstalar antes de cambiar de una APK
+a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
+principio.
+
+### Novedades de v1.5.0-rp5.5
+
+- **Descripciones de los logros.** Cada fila de la lista de logros muestra ahora, debajo del título, una línea con lo
+  que hay que hacer para conseguirlo, en los 11 idiomas del juego (el que tengas elegido en sus ajustes). Los ficheros
+  del juego no traen descripciones, así que las incluye el port: son los textos oficiales de Steam en japonés, inglés,
+  francés, italiano, alemán, español, coreano y chino simplificado y tradicional; el ruso y el neerlandés, que Steam no
+  tiene, son traducciones propias del port con los términos del juego. Como el título, la descripción de un logro sin
+  conseguir queda oculta (`????`) hasta que tocas la fila (o pulsas A), porque puede destripar la historia; otro toque
+  la vuelve a ocultar. Si una descripción no cupiera en una línea, se reduce el tamaño de letra hasta un mínimo (por
+  debajo de él se cortaría; la descripción más larga en español cupo a tamaño completo en la RP5).
+- **El DLC gratuito, activado de serie.** El único DLC del juego, *6C2P4A118680823* (gratuito y exclusivo de Switch:
+  réplicas del cuerpo de 2P, 9P y P2, uniformes de YoRHa 1 y 2, prototipo de uniforme YoRHa, los aspectos de pod
+  *Mama* y *Carrier*, máscaras de zorro blanca y negra, adorno bajo la luna y adorno floral antiguo), no trae datos: es
+  solo un código de desbloqueo, un fichero `data500.cpk` con `dlc/custom_01.txt` = `1`; los objetos ya están en el
+  juego base. El port responde ahora al juego que el DLC está instalado y le sirve ese fichero, así que el juego arranca
+  como si lo tuvieras y los objetos aparecen en *Objeto → Objetos clave*, sin copiar nada. El fichero no se toma del
+  juego: lo genera `tools/dlc_cpk.py` (sale idéntico byte a byte al original) y la app lo escribe la primera vez en
+  `aoc_port/1/` dentro de la carpeta del juego. Si ya tienes tu propio DLC extraído en `aoc/1/` (o en la ruta de
+  `rutas.txt` con `aoc 1=`), se usa el tuyo; esa carpeta debe tener `data500.cpk` en su raíz. Para no tenerlo, crea un
+  fichero vacío `sin_dlc` en la carpeta del juego (se lee al arrancar el juego).
+- **Probado** en una Retroid Pocket 5 cargando la misma partida con y sin DLC: con DLC, *Objetos clave* muestra los
+  objetos del DLC (se vieron los nueve primeros de la lista: Mama, Carrier, réplicas, uniformes, máscara de zorro…); sin DLC (`sin_dlc`) está vacío. La lista de logros con descripciones se comprobó en español en la RP5
+  (incluida la más larga y el ocultar/enseñar); los demás idiomas no se han visto en el aparato. El contador mostró 30
+  fps en las capturas (no se midió la cadencia de fotogramas, que sigue siendo la medida en rp5.3) y no hubo ningún
+  fallo de la GPU en el registro del kernel durante las pruebas; las partidas no se tocaron.
 
 Port nativo para Android de la versión de consola de **NieR:Automata The End of YoRHa Edition**. El código ARM64 del juego corre directo en la
 CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobre Vulkan.
@@ -224,7 +260,8 @@ CPU y este proyecto reimplementa el SDK de la consola y la API gráfica NVN sobr
 - **Necesitas tu propia copia del juego**, versión 1.0.2, con el ExeFS y la RomFS ya extraídos en tu consola, como
   carpetas normales. Salen de tu propia copia: si tu consola tiene firmware modificado, sus herramientas homebrew los
   extraen. La app solo lee esas carpetas y te dice qué falta si algo no está. Este repositorio no tiene código ni
-  archivos del juego.
+  archivos del juego (solo las descripciones cortas de los logros, citadas de Steam y acreditadas en
+  THIRD_PARTY_NOTICES.md).
 - Descarga la APK de [Releases](https://github.com/Ninoh-FOX/nier-recomp/releases/latest) e instálala. Copia esas carpetas al
   dispositivo, abre la app, dale el permiso de archivos, elige la carpeta y pulsa *Iniciar juego*.
   Las partidas y la caché de shaders se guardan en esa misma carpeta.

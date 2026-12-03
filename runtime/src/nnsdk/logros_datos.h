@@ -22,6 +22,10 @@ const char* language_suffix(int language);
 // Los 47 títulos (UTF-8) en ese idioma; vacío el que falte. false si no se pudo leer nada.
 bool load_titles(const std::string& romfs, int language, std::vector<std::string>* titles, std::string* error);
 
+// Descripción del logro id (0..46) en ese idioma, UTF-8; no está en los ficheros del juego: la trae el port
+// (logros_descripciones.cpp). "" si el idioma o el id no valen.
+const char* description(int language, int id);
+
 // Icono NN (1..47, o 99 el de bloqueado) en RGBA8, kIconSize x kIconSize. false si no se pudo.
 bool load_icon(const std::string& romfs, int number, std::vector<uint8_t>* rgba, std::string* error);
 

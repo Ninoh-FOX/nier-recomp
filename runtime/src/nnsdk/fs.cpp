@@ -3,7 +3,7 @@
 // nn::fs sobre carpetas de la Flip. Cada punto de montaje del juego ("rom:", "save:"…) se
 // traduce a una carpeta bajo NIER_DATA (por defecto /sdcard/NieR):
 //   rom:  -> romfs/      (RomFS del juego con el update aplicado)
-//   aoc:  -> aoc/<n>/    (DLC)
+//   aoc:  -> aoc/<n>/    (DLC; el único del juego lo da el port: ver dlc_dir)
 //   save: -> save/       (partidas)
 // salvo que <datos>/rutas.txt diga otra cosa para rom: y aoc: (rutas.h).
 
@@ -25,6 +25,7 @@
 #include "nnsdk/runtime.h"
 #include "nnsdk/host.h"
 #include "nnsdk/types.h"
+#include "dlc_cpk.h"  // generado por tools/dlc_cpk.py
 
 namespace nn {
 namespace account {
@@ -155,6 +156,70 @@ Result change(bool save, Fn fn) {
     return r;
 }
 
+// El único DLC del juego (0100B8E016F77001, índice 1) no trae datos: su RomFS es data500.cpk, un CPK con
+// dlc/custom_01.txt = "1", que es lo que el juego mira para darlo por instalado. El port lo da siempre (salvo
+// <datos>/sin_dlc): nn::aoc lo cuenta y MountAddOnContent monta su contenido. Por orden: la carpeta de rutas.txt
+// ("aoc 1="), la de siempre (<datos>/aoc/1) si alguien puso ahí su DLC, o la del port (<datos>/aoc_port/1), donde se
+// escribe el CPK generado por tools/dlc_cpk.py si falta o no es idéntico. Se prepara una vez, antes de anunciarlo: el
+// juego aborta si el montaje de un DLC anunciado falla.
+constexpr int kDlcIndex = 1;
+constexpr char kDlcFile[] = "/data500.cpk";  // el juego abre "aoc:/data500.cpk"
+
+bool readable(const std::string& path) {
+    struct stat st{};
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(path.c_str(), R_OK) == 0;
+}
+
+bool same_as_generated(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    uint8_t buf[sizeof kDlcCpk + 1];
+    size_t got = 0;
+    for (ssize_t n; got < sizeof buf && (n = read(fd, buf + got, sizeof buf - got)) > 0;) got += static_cast<size_t>(n);
+    close(fd);
+    return got == sizeof kDlcCpk && memcmp(buf, kDlcCpk, sizeof kDlcCpk) == 0;
+}
+
+// Escribe el CPK en dir (carpeta del port): tmp, fsync y rename. true si queda idéntico.
+bool write_generated(const std::string& dir) {
+    const std::string path = dir + kDlcFile;
+    if (same_as_generated(path)) return true;
+    mkdir((data_dir() + "/aoc_port").c_str(), 0775);
+    mkdir(dir.c_str(), 0775);
+    const std::string tmp = path + ".tmp";
+    const int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
+    bool ok = fd >= 0 && write(fd, kDlcCpk, sizeof kDlcCpk) == static_cast<ssize_t>(sizeof kDlcCpk);
+    if (fd >= 0) ok = fsync(fd) == 0 && ok, ok = close(fd) == 0 && ok;
+    ok = ok && rename(tmp.c_str(), path.c_str()) == 0;
+    if (!ok) {
+        printf("[fs] DLC: no se pudo escribir %s (errno %d)\n", path.c_str(), errno);
+        unlink(tmp.c_str());
+        return false;
+    }
+    printf("[fs] DLC: escrito %s\n", path.c_str());
+    return same_as_generated(path);
+}
+
+// La carpeta que se monta para el DLC; vacía si está apagado o no hay ninguna utilizable.
+const std::string& dlc_dir() {
+    static const std::string dir = []() -> std::string {
+        if (access((data_dir() + "/sin_dlc").c_str(), F_OK) == 0) {
+            printf("[fs] DLC: apagado (sin_dlc)\n");
+            return {};
+        }
+        const auto& aoc = rutas::get().aoc;
+        if (const auto it = aoc.find(kDlcIndex); it != aoc.end()) {
+            if (readable(it->second + kDlcFile)) return it->second;
+            printf("[fs] DLC: rutas.txt apunta a %s, sin %s legible\n", it->second.c_str(), kDlcFile);
+            return {};
+        }
+        if (const std::string own = data_dir() + "/aoc/" + std::to_string(kDlcIndex); readable(own + kDlcFile)) return own;
+        const std::string port = data_dir() + "/aoc_port/" + std::to_string(kDlcIndex);
+        return write_generated(port) ? port : std::string();
+    }();
+    return dir;
+}
+
 void log_open(const char* path, bool ok) {
     if (!ok)
         printf("[fs] no existe: %s\n", path);
@@ -182,6 +247,11 @@ Result MountRom(const char* name, void*, size_t) {
     return ResultSuccess;
 }
 Result MountAddOnContent(const char* name, int index, void*, size_t) {
+    if (index == kDlcIndex) {  // el del juego: solo la carpeta ya preparada (la que se anunció)
+        if (dlc_dir().empty()) return kTargetNotFound;
+        mount(name, dlc_dir());
+        return ResultSuccess;
+    }
     const auto& aoc = rutas::get().aoc;
     if (const auto it = aoc.find(index); it != aoc.end()) {
         mount(name, it->second);
@@ -348,6 +418,16 @@ Result ReadDirectory(int64_t* out, DirectoryEntry* entries, DirectoryHandle h, i
 }
 
 }  // namespace nn::fs
+
+// nn::aoc: el juego cuenta sus DLC al arrancar (y al cargar), los lista y monta cada uno como "aoc:".
+namespace nn::aoc {
+int CountAddOnContent() { return dlc_dir().empty() ? 0 : 1; }
+int ListAddOnContent(int* out, int offset, int count) {
+    if (!out || offset != 0 || count < 1 || dlc_dir().empty()) return 0;
+    out[0] = kDlcIndex;
+    return 1;
+}
+}  // namespace nn::aoc
 
 // fopen del juego. En la Switch la libc entiende los montajes de nn::fs ("rom:/…"); la de bionic no, y devolvía NULL: así se
 // precarga la iluminación global (rom:/Enlighten/*.enlMeta y *.rss) y sin ella los interiores se iluminaban con el cubo de

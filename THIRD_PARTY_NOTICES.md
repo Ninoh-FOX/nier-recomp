@@ -21,6 +21,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [catherine-recomp](https://github.com/IamWilmar/catherine-recomp) | Basis of the rumble thread in `runtime/src/loader/android_main.cpp` and `runtime/src/nnsdk/hid.cpp` | GPL-3.0-or-later |
 | Eden commit `f8f85c78b0` (#4635) | Basis of `tools/patches/eden-fold-quad-derivative.patch` | GPL-3.0-or-later |
 | Android NDK `native_app_glue` | NativeActivity glue | Apache-2.0 |
+| Achievement descriptions | One-line texts in `runtime/src/nnsdk/logros_descripciones.cpp`: the official descriptions published on Steam for NieR:Automata (app 524220) in nine languages; the Russian and Dutch ones are this fork's own translations | Text © SQUARE ENIX CO., LTD.; quoted short descriptions, not covered by this project's license |
 
 Lossless Scaling and its `Lossless.dll` are not distributed here; the DLL must come from the user's own purchase.
 

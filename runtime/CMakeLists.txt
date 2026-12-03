@@ -18,6 +18,7 @@ add_library(nnsdk SHARED
   src/nnsdk/libc.cpp
   src/nnsdk/logros.cpp
   src/nnsdk/logros_datos.cpp
+  src/nnsdk/logros_descripciones.cpp
   src/nnsdk/mem.cpp
   src/nnsdk/movie.cpp
   src/nnsdk/oe.cpp
@@ -50,7 +51,14 @@ add_library(nnsdk SHARED
   src/nnsdk/os.cpp
   src/nnsdk/vi.cpp
 )
-target_include_directories(nnsdk PRIVATE src)
+target_include_directories(nnsdk PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/gen)
+# El contenido del DLC (nnsdk/fs.cpp), generado: no se copia ningún fichero del juego.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/gen/dlc_cpk.h
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/gen
+  COMMAND Python3::Interpreter ${CMAKE_CURRENT_LIST_DIR}/../tools/dlc_cpk.py --header ${CMAKE_CURRENT_BINARY_DIR}/gen/dlc_cpk.h
+  DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../tools/dlc_cpk.py VERBATIM)
+target_sources(nnsdk PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen/dlc_cpk.h)
 # Recompilador de shaders de Eden (GPL-3): libnnsdk.so queda bajo GPL-3.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 add_subdirectory(recompiler)
