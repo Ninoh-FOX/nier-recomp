@@ -36,6 +36,12 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.2-rp5:** the sun's lens flare can now go out when the sun is hidden behind geometry. The port runs a real
+>   Vulkan occlusion query for the game's light probes (a 4-vertex strip drawn with depth test and no colour writes,
+>   between a counter reset and its report) and writes the measured samples back to the game when the GPU finishes;
+>   the other samples reports stay synthetic. In the desert test the flare went out when the sun was behind the rocks:
+>   sun in view 36,964-53,846 samples (flare on), behind the rocks 41-656 (flare off). The `sin_oclusion` file turns the
+>   real measurement off live and restores the synthetic report.
 > - **1.7.1-rp5:** the periodic flicker of the sun's rainbow lens flare (verified in front of the Goliath arm in the
 >   factory) is gone. The game resets the occlusion counter before each samples report seen, and the port ignored it:
 >   the counter kept growing and the game hid the flare about 4 frames out of 8 (consistent with its low half turning
@@ -49,7 +55,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
 >   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.7.1-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.2-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -60,11 +66,17 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - Some unevenness of frame pacing, as measured above.
 > - Rare recovered GPU hangs (the kernel reports "GPU hang", the game keeps running after a brief stall): seen
 >   with 1.6.0 and during the development of 1.7.0 (about three in four hours of repeated loading in the desert camp).
->   Their cause is still open and being investigated. In the final 2 × 8 minute runs of the released build there was
->   none.
-> - The sun's lens flare also shows when the sun is on screen but hidden behind geometry (for example behind the
->   structures around the Goliath arm): the port does not measure occlusion and every query reports "visible". When the
->   sun leaves the screen the game removes the flare itself, as on the console.
+>   Their cause is still open and being investigated. **1.7.2-rp5 is released with two of them in its final test
+>   batch.** The batch lasted about 75 minutes in all, including the tests of both versions. The kernel logged two
+>   recovered hangs with 1.7.2, one during the series of loads and one in an 8-minute run; none in the two runs of
+>   1.7.1 nor in four later runs of 1.7.2. Similar hangs had been seen before. Whether the occlusion change played a
+>   part is still undetermined. Released by the maintainer's decision.
+> - Pacing of 1.7.2 (frame presentation intervals above 40 ms in the sampled windows, 16 windows of ~108 per 8-minute
+>   run): 270 and 212 against 148 and 164 for 1.7.1 in the final batch; a later A/B of the same APK with the real
+>   occlusion and with synthetic reports (`sin_oclusion`) did not reproduce the pacing regression (142 and 179 with
+>   it, 180 and 193 without). About 30 fps on average in every run.
+> - Real occlusion (1.7.2) was checked against rocks in the desert; the Goliath arm with the camera moving, and the
+>   cloudy City Ruins (where the game does not send the sun probe), were not re-tested.
 > - A horizontal orange streak in the flight section has not been compared with the original.
 > - Frame generation (LSFG, optional, off by default) **was tested** with this driver on 2026-12-02: it works, but
 >     - in menus it interpolates the menu together with the game, so moving the cursor or changing text can show
@@ -90,6 +102,15 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >
 > **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices;
 > `sin_vibracion` turns the rumble off. All are read at start-up.
+
+## Screenshots
+
+Taken on a Retroid Pocket 5 with 1.7.2-rp5 (frame counter at the top left).
+
+| | |
+|---|---|
+| ![Desert camp](docs/capturas/campamento.jpg) | ![Desert camp, tents](docs/capturas/desierto.jpg) |
+| ![Pause menu with the ACHIEVEMENTS button](docs/capturas/menu.jpg) | ![Achievements list](docs/capturas/logros.jpg) |
 
 ## Status
 
@@ -260,6 +281,29 @@ conseguidos desde esta versión. Desde la 1.7.0 el paquete es otro (`io.github.n
 anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
 principio.
 
+Capturas (Retroid Pocket 5, 1.7.2-rp5): ver *Screenshots* más arriba.
+
+### Novedades de v1.7.2-rp5
+
+- **El destello del sol puede apagarse cuando el sol queda tapado.** El port lanza una consulta de oclusión real de
+  Vulkan para las sondas de luz del juego (una tira de 4 vértices con prueba de profundidad y sin escribir color, entre
+  el reinicio del contador y su informe) y escribe en la memoria del juego las muestras medidas cuando la GPU termina;
+  los demás informes de muestras siguen siendo sintéticos. En la prueba del desierto, el destello se apagó al quedar el
+  sol detrás de las rocas: con el sol a la vista, 36.964-53.846 muestras (con destello); tapado, 41-656 (sin
+  destello). El fichero `sin_oclusion` desactiva en vivo la medición real y vuelve al informe sintético.
+- Pruebas de la versión final: 6 cargas seguidas bien y bien también con HOME durante *CARGANDO*; ~30 fps en todas
+  las pasadas. En la tanda final, dos pasadas de 8 minutos contra la 1.7.1 dieron más intervalos de presentación de
+  más de 40 ms en las ventanas muestreadas en la 1.7.2 (270 y 212 frente a 148 y 164), pero la A/B posterior con el
+  mismo APK, con la oclusión real y con informes sintéticos (`sin_oclusion`), no reprodujo ese empeoramiento (142 y 179
+  con oclusión, 180 y 193 sin ella).
+- **Se publica con dos cuelgues de GPU recuperados en su tanda final**, por decisión del autor del fork. La tanda
+  duró unos 75 minutos en total, incluidas las pruebas de ambas versiones. El kernel registró dos cuelgues recuperables
+  con la 1.7.2, uno durante la serie de cargas y otro en una pasada de ocho minutos; ninguno en las dos pasadas de la
+  1.7.1 ni en las cuatro posteriores de la 1.7.2. Ya se habían observado cuelgues similares. Sigue sin determinarse si
+  el cambio de oclusión influyó; se sigue investigando.
+- No se volvió a probar el brazo del Goliat con la cámara en movimiento ni la ciudad en ruinas nublada (allí el juego
+  no lanza la sonda del sol).
+
 ### Novedades de v1.7.1-rp5
 
 - **El destello del sol ya no parpadea.** El arcoíris del sol, comprobado frente al brazo del Goliat en la fábrica,
@@ -268,8 +312,7 @@ principio.
   con que su mitad baja se volviera negativa cada ~4 fotogramas. Medido en la consola con el mismo encuadre: sin el
   arreglo, 42 saltos de intensidad en 5 segundos; con él, ninguno. Los informes siguen siendo sintéticos: todo cuenta
   como visible, así que el destello también sale cuando el sol está en pantalla pero tapado por una estructura
-  (cuando el sol sale del encuadre, el juego lo quita como en la consola). Medir la oclusión de verdad queda para otra
-  versión.
+  (cuando el sol sale del encuadre, el juego lo quita como en la consola). Desde la 1.7.2 la oclusión se mide de verdad.
 
 ### Novedades de v1.7.0-rp5
 

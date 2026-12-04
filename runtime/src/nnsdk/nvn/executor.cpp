@@ -830,8 +830,28 @@ private:
             bool end;       // el del final del frame (16 bytes detrás del del comienzo)
         };
         std::vector<Stamp> stamps;
+        // Sondas de luz (ver ResetCounter): consultas de oclusión reales; el número de muestras se copia al informe
+        // del juego cuando el envío termina, como los timestamps.
+        VkQueryPool occl = VK_NULL_HANDLE;
+        uint32_t occl_used = 0;
+        struct Occl {
+            uint32_t query;
+            uint64_t address;
+            uint64_t stamp;  // el timestamp del informe: los 16 bytes se publican juntos al terminar
+            bool traced;
+        };
+        std::vector<Occl> occls;
     };
     static constexpr uint32_t kStampsPerSlot = 64;
+    static constexpr uint32_t kOcclPerSlot = 32;
+    // Consulta de oclusión de la sonda entre el último ResetCounter y su ReportCounter (ver ResetCounter).
+    bool occl_on_ = true;       // interruptor sin_oclusion: todas sintéticas, como en la 1.7.1
+    bool occl_precise_ = false;  // occlusionQueryPrecise: número exacto de muestras
+    bool occl_armed_ = false;    // hubo un ResetCounter de SAMPLES_PASSED y aún no su informe
+    int occl_query_ = -1, occl_slot_ = -1;  // la consulta medida (y su contexto) desde ese reset
+    uint64_t occl_epoch_ = 0;    // ...y su grabación (descriptor_epoch_): cur_ es circular
+    int occl_draws_ = 0;         // draws desde ese reset (satura en 2): solo vale si fue uno
+    VkResult write_occl(InFlight& f);
     // Tiempos de GPU para la resolución dinámica del juego (ver ReportCounter): un tick de la GPU en ticks de 614,4 MHz
     // (las unidades de NVN), el comienzo del último frame y lo que tardó.
     double stamp_scale_ = 32.0;
@@ -905,16 +925,22 @@ private:
     // Envíos a la cola y el último terminado (todos los anteriores también: la señal de un fence cubre lo enviado
     // antes a la cola). completed_ lo adelanta también quien espera un envío desde otro hilo.
     std::atomic<uint64_t> submitted_{0}, completed_{0};
-    void note_completed(uint64_t submit) {  // con fence_mutex_
+    // Devuelve VK_ERROR_DEVICE_LOST si no se pudieron leer las sondas de oclusión: entonces no da nada por terminado
+    // y quien llama lanza el fallo (gpu_fatal), sin que el juego vea el envío acabado con el informe sin escribir.
+    VkResult note_completed(uint64_t submit) {  // con fence_mutex_
         InFlight* done[kInFlight];
         int n = 0;
         for (InFlight& f : inflight_)
-            if (f.pending && f.submit <= submit && !f.stamps.empty()) done[n++] = &f;
+            if (f.pending && f.submit <= submit && (!f.stamps.empty() || !f.occls.empty())) done[n++] = &f;
         std::sort(done, done + n, [](const InFlight* a, const InFlight* b) { return a->submit < b->submit; });
-        for (int k = 0; k < n; k++) write_stamps(*done[k]);
+        for (int k = 0; k < n; k++) {
+            if (const VkResult r = write_occl(*done[k]); r != VK_SUCCESS) return r;
+            write_stamps(*done[k]);
+        }
         uint64_t c = completed_.load(std::memory_order_relaxed);
         while (c < submit && !completed_.compare_exchange_weak(c, submit, std::memory_order_acq_rel)) {
         }
+        return VK_SUCCESS;
     }
     VkCommandBuffer cmd_ = VK_NULL_HANDLE;
     bool recording_ = false;
@@ -1169,6 +1195,16 @@ bool Executor::init() {
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = kStampsPerSlot;
         if (vkCreateQueryPool(c->device, &qi, nullptr, &f.queries) != VK_SUCCESS) f.queries = VK_NULL_HANDLE;
+        VkQueryPoolCreateInfo oi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        oi.queryType = VK_QUERY_TYPE_OCCLUSION;
+        oi.queryCount = kOcclPerSlot;
+        if (vkCreateQueryPool(c->device, &oi, nullptr, &f.occl) != VK_SUCCESS) f.occl = VK_NULL_HANDLE;
+    }
+    {
+        VkPhysicalDeviceFeatures features{};  // vk.cpp activa todas las que hay (salvo robustBufferAccess)
+        vkGetPhysicalDeviceFeatures(c->gpu, &features);
+        occl_precise_ = features.occlusionQueryPrecise;
+        NVN_LOG("oclusión: consultas %s, precisas %d\n", inflight_[0].occl ? "sí" : "no", int(occl_precise_));
     }
     {
         uint32_t n = 0;
@@ -1217,7 +1253,8 @@ void Executor::wait_slot(InFlight& f) {
     if (const VkResult r = vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX); r != VK_SUCCESS) gpu_fatal(r, "fence del ejecutor");
     prof_gpu_wait_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
     std::lock_guard lock(fence_mutex_);
-    note_completed(f.submit);  // antes de dejar de estar en vuelo: quien no lo encuentre ya lo ve terminado
+    // Antes de dejar de estar en vuelo: quien no lo encuentre ya lo ve terminado.
+    if (const VkResult r = note_completed(f.submit); r != VK_SUCCESS) gpu_fatal(r, "sondas de oclusión");
     f.pending = false;
 }
 
@@ -1275,6 +1312,8 @@ void Executor::begin() {
     recording_ = true;
     f.stamps.clear();  // ya escritos (wait_slot) o de un envío que no se mandó
     if (f.queries) vkCmdResetQueryPool(cmd_, f.queries, 0, kStampsPerSlot);
+    f.occls.clear(), f.occl_used = 0;
+    if (f.occl) vkCmdResetQueryPool(cmd_, f.occl, 0, kOcclPerSlot);
     // Lo de este envío va después de todo lo anterior (subidas que pisan texturas que otro envío aún
     // lee, render targets que se muestrean…): antes lo garantizaba esperar a la GPU en cada envío.
     VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -1486,6 +1525,26 @@ int64_t Executor::reserve_margin_ns() {
     return reserve_margin_;
 }
 
+// El envío de f terminó (con fence_mutex_): copia las muestras de sus sondas de luz a los informes del juego. Si la
+// lectura falla, el informe sintético de siempre (visible).
+VkResult Executor::write_occl(InFlight& f) {
+    if (f.occls.empty()) return VK_SUCCESS;
+    uint64_t samples[kOcclPerSlot] = {};
+    const VkResult r = vkGetQueryPoolResults(vk()->device, f.occl, 0, f.occl_used, sizeof samples, samples, sizeof samples[0],
+                                             VK_QUERY_RESULT_64_BIT);
+    // Dispositivo perdido: nada que publicar; note_completed no da el envío por terminado y quien llama lanza el
+    // fallo (fuera de los waiters de wait_submit). Las sondas se quedan: no se vuelven a leer (el proceso termina).
+    if (r == VK_ERROR_DEVICE_LOST) return r;
+    for (const InFlight::Occl& o : f.occls) {
+        const uint64_t report[2] = {r == VK_SUCCESS ? samples[o.query] : uint64_t{1} << 20, o.stamp};
+        memcpy(reinterpret_cast<void*>(o.address), report, sizeof report);
+        if (o.traced) NVN_LOG("oclusión: sonda %#llx -> %llu muestras%s\n", static_cast<unsigned long long>(o.address),
+                              static_cast<unsigned long long>(report[0]), r == VK_SUCCESS ? "" : " (sin resultado: visible)");
+    }
+    f.occls.clear();
+    return VK_SUCCESS;
+}
+
 // El envío de f terminó (con fence_mutex_): copia sus timestamps de la GPU a los informes del juego.
 void Executor::write_stamps(InFlight& f) {
     const uint32_t n = static_cast<uint32_t>(f.stamps.size());
@@ -1628,7 +1687,7 @@ bool Executor::wait_submit(uint64_t submit, uint64_t timeout_ns) {
                 const VkResult status = vkGetFenceStatus(vk()->device, slot->fence);
                 if (status != VK_SUCCESS && status != VK_NOT_READY) gpu_fatal(status, "estado de un fence");
                 if (status == VK_SUCCESS) {
-                    note_completed(submit);
+                    if (const VkResult r = note_completed(submit); r != VK_SUCCESS) gpu_fatal(r, "sondas de oclusión");
                     return true;
                 }
             }
@@ -1650,12 +1709,14 @@ bool Executor::wait_submit(uint64_t submit, uint64_t timeout_ns) {
     const auto now = std::chrono::steady_clock::now();
     const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
     const VkResult r = left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left) : vkGetFenceStatus(vk()->device, fence);
+    VkResult reports = VK_SUCCESS;
     {
         std::lock_guard lock(fence_mutex_);
-        if (r == VK_SUCCESS) note_completed(submit);
+        if (r == VK_SUCCESS) reports = note_completed(submit);
         if (--slot->waiters == 0) fence_cv_.notify_all();
     }
     if (r != VK_SUCCESS && r != VK_TIMEOUT && r != VK_NOT_READY) gpu_fatal(r, "fence del juego");
+    if (reports != VK_SUCCESS) gpu_fatal(reports, "sondas de oclusión");
     return r == VK_SUCCESS;
 }
 
@@ -1669,6 +1730,7 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     // (entre draws o al terminar un envío de Vulkan).
     split_ = !NVN_FLAG("un_envio");
     gpu_stamps_ = !NVN_FLAG("ts_cpu");
+    occl_on_ = !NVN_FLAG("sin_oclusion");
     skip_compaction_gs_ = !NVN_FLAG("sin_salto_gs");
     prof_gpu_report();
     run_stamps_ = 0;
@@ -1838,6 +1900,7 @@ void Executor::apply(const Command& c) {
                 if (v.faces & 2) target[1] = v.value;
             } else if constexpr (std::is_same_v<T, cmd::Draw>) {
                 const auto t0 = prof_now();
+                if (occl_armed_ && occl_draws_ < 2) occl_draws_++;
                 draw(v);
                 if (prof_timing_)
                     prof_draw_total_us_ += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1917,6 +1980,10 @@ void Executor::apply(const Command& c) {
                 // cambiaba de signo en su palabra baja cada ~2048 informes y el juego quitaba el destello del sol
                 // unos 4 frames de cada 8.
                 if (v.type == kCounterSamplesPassed) samples_passed_ = 0;
+                // Sondas de luz: tras el reset, NieR dibuja un cuadrado en la posición de una luz (el sol, la del Pod…)
+                // con test de profundidad, sin escribirla ni color, y pide sus muestras: con eso decide si la luz se ve
+                // y su destello. Ese draw se mide con una consulta de oclusión real (ver draw()).
+                if (v.type == kCounterSamplesPassed) occl_armed_ = occl_on_, occl_query_ = -1, occl_draws_ = 0;
                 if (frame_ == trace_frame_) NVN_LOG("F ResetCounter tipo %d\n", v.type);
             } else if constexpr (std::is_same_v<T, cmd::ReportCounter>) {
                 // Informe de 16 bytes: {valor, timestamp}. Ejecutamos al momento: el trabajo previo ya está.
@@ -1925,6 +1992,19 @@ void Executor::apply(const Command& c) {
                 // informe suma 1<<20 desde el último ResetCounter (el juego resetea antes de cada consulta).
                 uint64_t report[2] = {0, 0};
                 if (v.type == kCounterSamplesPassed) report[0] = samples_passed_ += uint64_t{1} << 20;
+                // Una sonda medida (un solo draw desde el reset, en esta misma grabación): el informe entero (muestras
+                // de la GPU y este timestamp) lo escribe write_occl al terminar el envío, antes de que el juego lo vea
+                // terminado; aquí no se escribe nada.
+                const bool measured = v.type == kCounterSamplesPassed && occl_query_ >= 0 && occl_draws_ == 1 &&
+                                      occl_slot_ == cur_ && occl_epoch_ == descriptor_epoch_ && recording_;
+                if (measured) {
+                    uint64_t now;
+                    asm volatile("mrs %0, cntvct_el0" : "=r"(now));
+                    inflight_[cur_].occls.push_back({static_cast<uint32_t>(occl_query_), v.address, now, frame_ == trace_frame_});
+                    if (frame_ == trace_frame_)
+                        NVN_LOG("F ReportCounter tipo 1 medido (consulta %d) -> %#llx\n", occl_query_, static_cast<unsigned long long>(v.address));
+                }
+                if (v.type == kCounterSamplesPassed) occl_armed_ = false, occl_query_ = -1;
                 if (frame_ == trace_frame_) {
                     const auto* old = reinterpret_cast<const uint32_t*>(v.address);
                     NVN_LOG("F ReportCounter había %08x %08x %08x %08x | %08x %08x %08x %08x\n", old[0], old[1], old[2], old[3],
@@ -1936,7 +2016,8 @@ void Executor::apply(const Command& c) {
                 // Ahora lo escribe la GPU, y al del final se le suma lo que cuesta el frame generado de LSFG, para que la
                 // resolución deje sitio a los dos (ver write_stamps).
                 InFlight& slot = inflight_[cur_];
-                if (v.type == kCounterTimestamp && gpu_stamps_ && slot.queries && recording_ &&
+                if (measured) {
+                } else if (v.type == kCounterTimestamp && gpu_stamps_ && slot.queries && recording_ &&
                     slot.stamps.size() < kStampsPerSlot) {
                     const uint32_t q = static_cast<uint32_t>(slot.stamps.size());
                     vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.queries, q);
@@ -4053,6 +4134,26 @@ void Executor::draw(const cmd::Draw& in) {
     }
 
     prof_mark(4, prof_t);
+    // Sonda de luz (ver ResetCounter): el único draw tras el reset, con test de profundidad, sin escribirla ni color
+    // en sus targets. Las consultas por objeto del pre-pase escriben profundidad: siguen sintéticas.
+    // Por ahora solo la forma vista en las trazas: un strip de 4 vértices, una instancia, función LEQUAL (4). Con
+    // occlusionQueryPrecise (el juego podría usar el número para atenuar); sin él, sintético. La consulta rodea solo
+    // el vkCmdDraw/vkCmdDrawIndexed directo, tras todo lo que puede fallar (occl_begin justo antes); los indirectos
+    // (argumentos en la GPU) quedan sintéticos.
+    bool occl_begun = false;
+    const auto& z = st_.depth_stencil;
+    const uint64_t color_bits = st_.rt.count >= 8 ? ~0ull : (1ull << (4 * st_.rt.count)) - 1;
+    const bool occl_probe = occl_armed_ && occl_precise_ && occl_query_ < 0 && occl_draws_ == 1 && in_render_pass_ &&
+                            recording_ && d.primitive == 5 && d.count == 4 && d.instances <= 1 && st_.rt.depth &&
+                            z.depth_test && !z.depth_write && z.depth_func == 4 && (st_.masks.masks & color_bits) == 0 &&
+                            inflight_[cur_].occl && inflight_[cur_].occl_used < kOcclPerSlot;
+    const auto occl_begin = [&] {
+        if (!occl_probe) return;
+        InFlight& slot = inflight_[cur_];
+        occl_query_ = static_cast<int>(slot.occl_used++), occl_slot_ = cur_, occl_epoch_ = descriptor_epoch_;
+        vkCmdBeginQuery(cmd_, slot.occl, static_cast<uint32_t>(occl_query_), VK_QUERY_CONTROL_PRECISE_BIT);
+        occl_begun = true;
+    };
     // 6. Dibujar. Los quads (NVN 7) se convierten a triángulos.
     if (d.primitive == 7) {
         uint32_t quads = static_cast<uint32_t>(d.count) / 4;
@@ -4070,6 +4171,7 @@ void Executor::draw(const cmd::Draw& in) {
             memcpy(out + q * 6, tri, sizeof tri);
         }
         vkCmdBindIndexBuffer(cmd_, al.buffer, al.offset, VK_INDEX_TYPE_UINT32);
+        occl_begin();
         vkCmdDrawIndexed(cmd_, quads * 6, std::max(d.instances, 1), 0, indices ? vertex_offset : 0, d.base_instance);
     } else if (gpu_args || gpu_index) {
         const VkIndexType type = d.index_type == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16;
@@ -4088,6 +4190,7 @@ void Executor::draw(const cmd::Draw& in) {
     } else if (cached_indices) {
         vkCmdBindIndexBuffer(cmd_, cached_indices->buffer, cached_indices->offset,
                              d.index_type == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        occl_begin();
         vkCmdDrawIndexed(cmd_, static_cast<uint32_t>(d.count), std::max(d.instances, 1), 0, vertex_offset, d.base_instance);
     } else if (indices) {
         // Vulkan 1.1 sin VK_EXT_index_type_uint8 activo: los índices de 8 bits se amplían a 16.
@@ -4099,11 +4202,14 @@ void Executor::draw(const cmd::Draw& in) {
         else
             memcpy(al.data, indices, VkDeviceSize{isize} * d.count);
         vkCmdBindIndexBuffer(cmd_, al.buffer, al.offset, d.index_type == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        occl_begin();
         vkCmdDrawIndexed(cmd_, static_cast<uint32_t>(d.count), std::max(d.instances, 1), 0, vertex_offset, d.base_instance);
     } else {
+        occl_begin();
         vkCmdDraw(cmd_, static_cast<uint32_t>(d.count), std::max(d.instances, 1), static_cast<uint32_t>(d.first) - first_vertex,
                   static_cast<uint32_t>(d.base_instance));
     }
+    if (occl_begun) vkCmdEndQuery(cmd_, inflight_[occl_slot_].occl, static_cast<uint32_t>(occl_query_));
     prof_mark(5, prof_t);
     // DEPURACIÓN: NIER_VOLCAR_TRAS="a,b,c": vuelca el render target 0 tras esos draws del frame trazado.
     if (frame_ == trace_frame_ && st_.rt.count > 0 && st_.rt.colors[0]) {
