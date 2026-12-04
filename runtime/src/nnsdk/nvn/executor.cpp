@@ -111,7 +111,7 @@ struct VariantIndex<T, std::variant<Ts...>> {
 };
 template <typename T>
 constexpr size_t kCommandIndex = VariantIndex<T, Command>::value;
-static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::FenceSync> == std::variant_size_v<Command> - 1);
+static_assert(kCommandIndex<cmd::SetRenderTargets> == 0 && kCommandIndex<cmd::ResetCounter> == std::variant_size_v<Command> - 1);
 
 // Mismos targets con las mismas vistas (lo que hay más allá de count no cuenta).
 bool same_targets(const cmd::SetRenderTargets& a, const cmd::SetRenderTargets& b) {
@@ -1911,11 +1911,18 @@ void Executor::apply(const Command& c) {
                 if (v.dst) v.dst->uploaded = false;  // se resube desde su memoria al usarla
             } else if constexpr (std::is_same_v<T, cmd::Barrier>) {
                 nvn_barrier(v.bits);
+            } else if constexpr (std::is_same_v<T, cmd::ResetCounter>) {
+                // Pone a cero el contador: los informes de SAMPLES_PASSED cuentan desde aquí, como en la consola.
+                // NieR resetea antes de cada consulta (sol, destellos). Sin el reset, el contador acumulado
+                // cambiaba de signo en su palabra baja cada ~2048 informes y el juego quitaba el destello del sol
+                // unos 4 frames de cada 8.
+                if (v.type == kCounterSamplesPassed) samples_passed_ = 0;
+                if (frame_ == trace_frame_) NVN_LOG("F ResetCounter tipo %d\n", v.type);
             } else if constexpr (std::is_same_v<T, cmd::ReportCounter>) {
                 // Informe de 16 bytes: {valor, timestamp}. Ejecutamos al momento: el trabajo previo ya está.
                 // SAMPLES_PASSED (1): NieR lo pide por objeto en el pre-pase de profundidad y solo dibuja en color
-                // lo que vio pasar muestras. Sin consultas de oclusión de verdad, todo cuenta como visible (con un
-                // contador creciente, por si compara dos informes).
+                // lo que vio pasar muestras. Sin consultas de oclusión de verdad, todo cuenta como visible: cada
+                // informe suma 1<<20 desde el último ResetCounter (el juego resetea antes de cada consulta).
                 uint64_t report[2] = {0, 0};
                 if (v.type == kCounterSamplesPassed) report[0] = samples_passed_ += uint64_t{1} << 20;
                 if (frame_ == trace_frame_) {

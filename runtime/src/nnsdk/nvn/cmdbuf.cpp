@@ -475,7 +475,7 @@ void nvnCommandBufferSetRenderEnableConditional(void* cmd, int mode, uint64_t co
 void nvnCommandBufferReportValue(void* cmd, uint32_t value, uint64_t address) {
     record(cmd, cmd::ReportValue{value, address});
 }
-void nvnCommandBufferResetCounter(void*, int) {}
+void nvnCommandBufferResetCounter(void* cmd, int type) { record(cmd, cmd::ResetCounter{type}); }
 void nvnCommandBufferClearBuffer(void* cmd, uint64_t address, size_t size, uint32_t value) {
     record(cmd, cmd::ClearBuffer{address, size, value});
 }

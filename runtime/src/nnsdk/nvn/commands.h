@@ -192,6 +192,9 @@ struct ReportCounter {
     int type;
     uint64_t address;
 };
+struct ResetCounter {
+    int type;
+};
 
 }  // namespace cmd
 
@@ -202,7 +205,8 @@ using Command = std::variant<cmd::SetRenderTargets, cmd::ClearColor, cmd::ClearD
                              MultisampleState, cmd::BindVertexAttribs, cmd::BindVertexStreams, cmd::SetPools,
                              cmd::Stencil, cmd::Draw, cmd::Dispatch, cmd::CopyBuffer, cmd::CopyTexture,
                              cmd::CopyBufferToTexture, cmd::Barrier, cmd::ReportCounter, cmd::BlendColor,
-                             cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::FenceSync>;
+                             cmd::RenderEnable, cmd::ReportValue, cmd::ClearBuffer, cmd::FenceSync,
+                             cmd::ResetCounter>;
 
 // Las listas se reciclan (cmdbuf.cpp) y vaciarlas no recorre sus ~35k comandos: que siga siendo así.
 static_assert(std::is_trivially_destructible_v<Command> && std::is_trivially_copyable_v<Command>);

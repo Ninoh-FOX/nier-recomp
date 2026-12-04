@@ -36,6 +36,10 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.1-rp5:** the periodic flicker of the sun's rainbow lens flare (verified in front of the Goliath arm in the
+>   factory) is gone. The game resets the occlusion counter before each samples report seen, and the port ignored it:
+>   the counter kept growing and the game hid the flare about 4 frames out of 8 (consistent with its low half turning
+>   negative every ~4 frames). The reports are still synthetic (everything counts as visible).
 > - **1.7.0-rp5:** fixes a world that, after loading a save, could stay dark until the app was restarted (copies of
 >   GPU-written data outlived the memory the game freed and reloaded; the port now drops the copies that overlap a
 >   memory pool when the game creates or frees it); a full review of the code (the swapchain is recreated again if that
@@ -45,7 +49,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
 >   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.7.0-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.1-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -58,7 +62,9 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   with 1.6.0 and during the development of 1.7.0 (about three in four hours of repeated loading in the desert camp).
 >   Their cause is still open and being investigated. In the final 2 × 8 minute runs of the released build there was
 >   none.
-> - The sun's lens flare can flicker; cause unknown.
+> - The sun's lens flare also shows when the sun is on screen but hidden behind geometry (for example behind the
+>   structures around the Goliath arm): the port does not measure occlusion and every query reports "visible". When the
+>   sun leaves the screen the game removes the flare itself, as on the console.
 > - A horizontal orange streak in the flight section has not been compared with the original.
 > - Frame generation (LSFG, optional, off by default) **was tested** with this driver on 2026-12-02: it works, but
 >     - in menus it interpolates the menu together with the game, so moving the cursor or changing text can show
@@ -254,6 +260,17 @@ conseguidos desde esta versión. Desde la 1.7.0 el paquete es otro (`io.github.n
 anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
 principio.
 
+### Novedades de v1.7.1-rp5
+
+- **El destello del sol ya no parpadea.** El arcoíris del sol, comprobado frente al brazo del Goliat en la fábrica,
+  desaparecía unos 4 de cada 8 fotogramas. El juego pone a cero el contador de oclusión antes de cada informe de
+  muestras observado y el port lo ignoraba: el contador crecía sin parar y el juego daba el sol por tapado. Encaja
+  con que su mitad baja se volviera negativa cada ~4 fotogramas. Medido en la consola con el mismo encuadre: sin el
+  arreglo, 42 saltos de intensidad en 5 segundos; con él, ninguno. Los informes siguen siendo sintéticos: todo cuenta
+  como visible, así que el destello también sale cuando el sol está en pantalla pero tapado por una estructura
+  (cuando el sol sale del encuadre, el juego lo quita como en la consola). Medir la oclusión de verdad queda para otra
+  versión.
+
 ### Novedades de v1.7.0-rp5
 
 - **Paquete nuevo: `io.github.ninohfox.nierport`.** Se instala como otra app, junto a la anterior
@@ -280,9 +297,10 @@ principio.
   - memoria que se perdía por cada hilo, y comprobaciones de los módulos del juego al cargarlos;
   - se retiró código sin uso.
 - Comparada con la 1.6.0 en la misma partida, en cuatro pasadas alternadas de 8 minutos: ~30 fps de media en todas,
-  con un 11,3-15,1 % de fotogramas de más de 40 ms en la 1.7.0 frente al 12,3 % de la 1.6.0. El uso de memoria es el
-  mismo y no creció durante la prueba. Los límites conocidos están en la nota del principio, incluidos los cuelgues de
-  GPU raros (aún sin causa conocida; ninguno en esas pasadas) y el parpadeo del destello del sol.
+  con un 11,3-15,1 % de fotogramas de más de 40 ms en la 1.7.0 frente al 12,3 % de la 1.6.0. El uso de memoria
+  se solapó con el de la 1.6.0 y no mostró crecimiento sostenido durante la prueba. Los límites conocidos están en la
+  nota del principio, incluidos los cuelgues de GPU raros (aún sin causa conocida; ninguno en esas pasadas). El parpadeo del destello del sol se corrigió en la
+  1.7.1.
 
 ### Novedades de v1.6.0-rp5
 
