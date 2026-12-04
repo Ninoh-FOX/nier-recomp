@@ -22,9 +22,16 @@ jobs:
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+          "$SDKM" "ndk;29.0.14206865" "build-tools;36.0.0" "platforms;android-36" > /dev/null
+      - name: Turnip build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build bison flex python3-mako python3-packaging python3-yaml > /dev/null
+          pip install --user meson==1.7.0
       - name: Third-party sources
         run: tools/setup.sh
+      - name: Turnip driver
+        run: tools/build_turnip.sh
       - name: Build APK
         run: tools/build_apk.sh
       - uses: actions/upload-artifact@v4

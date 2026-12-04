@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -50,42 +51,114 @@ uint32_t crc32(const uint8_t* p, size_t n) {
     return ~c;
 }
 
-void load() {
-    const char* data = getenv("NIER_DATA");
-    g_path = std::string(data ? data : ".") + "/logros.bin";
-    uint8_t buf[kFileSize + 1];
+// Lo leído de logros.bin. Missing: no existe (se empieza de cero); Unreadable: existe pero no se pudo leer (error de E/S
+// o de permisos): no se sabe qué tiene, así que no se puede escribir encima hasta leerlo (se perderían los logros).
+enum class Read { Ok, Missing, Damaged, Unreadable };
+std::atomic<bool> g_unread{false};  // el fichero existe y aún no se ha podido leer: save() lo reintenta antes de escribir
+
+Read read_file(uint8_t (&buf)[kFileSize + 1], ssize_t* size) {
+    *size = -1;
     const int fd = open(g_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        if (errno != ENOENT) printf("[logros] no se puede abrir %s: %s\n", g_path.c_str(), strerror(errno));
-        return;
+        if (errno == ENOENT) return Read::Missing;
+        printf("[logros] no se puede abrir %s: %s\n", g_path.c_str(), strerror(errno));
+        return Read::Unreadable;
     }
-    const ssize_t n = read(fd, buf, sizeof buf);
+    // Hasta el final o hasta el byte de más (un fichero más largo de lo debido): read puede devolver menos de lo pedido.
+    ssize_t n = 0;
+    int err = 0;
+    while (n < static_cast<ssize_t>(sizeof buf)) {
+        const ssize_t got = read(fd, buf + n, sizeof buf - n);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) {
+            err = errno;
+            n = -1;
+            break;
+        }
+        if (got == 0) break;
+        n += got;
+    }
     close(fd);
+    *size = n;
+    if (n < 0) {
+        printf("[logros] no se puede leer %s: %s\n", g_path.c_str(), strerror(err));
+        return Read::Unreadable;
+    }
     uint32_t version = 0, count = 0, crc = 0;
     if (n == static_cast<ssize_t>(kFileSize)) {
         memcpy(&version, buf + 4, 4), memcpy(&count, buf + 8, 4), memcpy(&crc, buf + kFileSize - 4, 4);
     }
     if (n != static_cast<ssize_t>(kFileSize) || memcmp(buf, kMagic, 4) != 0 || version != kVersion || count != kIds ||
-        crc != crc32(buf, kFileSize - 4)) {
-        // No se pisa: se aparta para poder mirarlo, y se empieza de cero.
-        const std::string bad = g_path + ".mal";
-        rename(g_path.c_str(), bad.c_str());
-        printf("[logros] %s dañado (%zd bytes): apartado como %s\n", g_path.c_str(), n, bad.c_str());
-        return;
-    }
+        crc != crc32(buf, kFileSize - 4))
+        return Read::Damaged;
+    return Read::Ok;
+}
+
+// Junta lo leído con lo que ya hay en memoria (de cada logro, la primera fecha). Devuelve cuántos tiene el fichero.
+int merge(const uint8_t* buf) {
     int got = 0;
     for (int k = 0; k < kIds; k++) {
         int64_t t;
         memcpy(&t, buf + 12 + 8 * k, 8);
-        g_times[k].store(t < 0 ? 0 : t);
-        got += t > 0;
+        if (t <= 0) continue;
+        got++;
+        int64_t cur = g_times[k].load();
+        while ((cur == 0 || t < cur) && !g_times[k].compare_exchange_weak(cur, t)) {
+        }
     }
-    printf("[logros] %d de %d conseguidos (de %s)\n", got, kIds, g_path.c_str());
+    return got;
+}
+
+void load() {
+    const char* data = getenv("NIER_DATA");
+    g_path = std::string(data ? data : ".") + "/logros.bin";
+    uint8_t buf[kFileSize + 1];
+    ssize_t n = -1;
+    switch (read_file(buf, &n)) {
+        case Read::Missing: return;
+        case Read::Unreadable: g_unread = true; return;
+        case Read::Damaged: {
+            // No se pisa: se aparta para poder mirarlo (sin pisar uno apartado antes), y se empieza de cero.
+            std::string bad;
+            int moved = -1;
+            for (int k = 0; k < 100 && moved != 0; k++) {
+                bad = g_path + ".mal." + std::to_string(time(nullptr)) + (k ? "." + std::to_string(k) : "");
+                // Sin reemplazar nunca otro apartado (RENAME_NOREPLACE); si el sistema de ficheros no lo admite, rename
+                // solo si ese nombre no existe.
+                moved = static_cast<int>(syscall(SYS_renameat2, AT_FDCWD, g_path.c_str(), AT_FDCWD, bad.c_str(), 1u /* RENAME_NOREPLACE */));
+                if (moved != 0 && (errno == ENOSYS || errno == EINVAL)) {
+                    if (access(bad.c_str(), F_OK) != 0)
+                        moved = rename(g_path.c_str(), bad.c_str());
+                    else
+                        errno = EEXIST;  // ocupado: el siguiente nombre
+                }
+                if (moved != 0 && errno != EEXIST) break;  // otro error: no se sigue probando nombres
+            }
+            if (moved == 0) {
+                printf("[logros] %s dañado (%zd bytes): apartado como %s\n", g_path.c_str(), n, bad.c_str());
+            } else {
+                printf("[logros] %s dañado (%zd bytes) y no se pudo apartar (%s): no se escribirá encima\n", g_path.c_str(), n,
+                       strerror(errno));
+                g_unread = true;
+            }
+            return;
+        }
+        case Read::Ok: break;
+    }
+    printf("[logros] %d de %d conseguidos (de %s)\n", merge(buf), kIds, g_path.c_str());
 }
 
 // Escribe el estado actual: temporal en la misma carpeta, fsync, rename y fsync de la carpeta. false si algo falla
 // (el fichero anterior queda intacto).
 bool save() {
+    if (g_unread) {  // primero, leer lo que ya tiene el fichero; sin eso no se escribe encima
+        uint8_t old[kFileSize + 1];
+        ssize_t n = -1;
+        const Read r = read_file(old, &n);
+        if (r == Read::Unreadable || r == Read::Damaged) return false;
+        if (r == Read::Ok) printf("[logros] %s leído al fin: %d logros juntados\n", g_path.c_str(), merge(old));
+        g_unread = false;
+    }
     uint8_t buf[kFileSize];
     memcpy(buf, kMagic, 4);
     const uint32_t version = kVersion, count = kIds;

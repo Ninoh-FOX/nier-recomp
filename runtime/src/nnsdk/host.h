@@ -49,6 +49,9 @@ struct NnsdkInput {
 // La escribe el loader (APP_CMD_TERM_WINDOW / INIT_WINDOW, serial + 1 en cada cambio); el presentador (window.cpp)
 // deja de usar la vieja, crea la superficie y el swapchain en la nueva y apunta en done el serial que ya atendió.
 struct NnsdkWindow {
+    // window cambia bajo window_lock; quien la vaya a usar toma su referencia (ANativeWindow_acquire) bajo ese mismo
+    // candado: así no la destruye un TERM_WINDOW entre leerla y adquirirla.
+    std::mutex window_lock;
     std::atomic<void*> window{nullptr};
     std::atomic<uint32_t> serial{0}, done{0};
     std::atomic<bool> background{false};  // actividad en pausa (HOME, otra app): sin sonido

@@ -38,9 +38,14 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
     p.storage = static_cast<uint8_t*>(b->storage);
     p.size = b->size;
     p.flags = b->flags;
+    nvn::note_memory_event(nvn::MemoryEvent::PoolInitialize, reinterpret_cast<uint64_t>(p.storage), p.size);
     return 1;
 }
-void nvnMemoryPoolFinalize(void* pool) { nvn::g_memory_pools.destroy(pool); }
+void nvnMemoryPoolFinalize(void* pool) {
+    if (nvn::MemoryPool* p = nvn::g_memory_pools.get(pool))
+        nvn::note_memory_event(nvn::MemoryEvent::PoolFinalize, reinterpret_cast<uint64_t>(p->storage), p->size);
+    nvn::g_memory_pools.destroy(pool);
+}
 
 void* nvnMemoryPoolMap(const void* pool) {
     nvn::MemoryPool* p = nvn::g_memory_pools.get(pool);

@@ -1,4 +1,4 @@
-package io.github.iamwilmar.nierport;
+package io.github.ninohfox.nierport;
 
 import java.io.BufferedReader;
 import java.io.File;

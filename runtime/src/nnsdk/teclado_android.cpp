@@ -74,7 +74,13 @@ struct HiloJava {
             if (v->AttachCurrentThread(&env, &args) == JNI_OK) enganchado = true;
             else env = nullptr;
         }
-        if (env && env->PushLocalFrame(32) != JNI_OK) env->ExceptionClear();
+        // Sin marco de referencias locales no se usa (env queda nulo): el destructor no saca lo que no se metió.
+        if (env && env->PushLocalFrame(32) != JNI_OK) {
+            env->ExceptionClear();
+            if (enganchado) v->DetachCurrentThread();
+            env = nullptr;
+            enganchado = false;
+        }
     }
     ~HiloJava() {
         if (!env) return;

@@ -38,11 +38,11 @@ size_t safe_copy(void* dst, const void* src, size_t size) {
     return n > 0 ? static_cast<size_t>(n) : 0;
 }
 
-void dump_code(uint64_t code, const std::string& name) {
+void dump_code(uint64_t code, const std::string& name, size_t max = 64 * 1024) {
     const char* data = getenv("NIER_DATA");
     std::string dir = std::string(data ? data : "/sdcard/NieR") + "/shaders";
     mkdir(dir.c_str(), 0775);
-    std::vector<uint8_t> buf(64 * 1024);
+    std::vector<uint8_t> buf(max);
     size_t n = safe_copy(buf.data(), reinterpret_cast<const void*>(code), buf.size());
     if (FILE* f = fopen((dir + "/" + name + ".code").c_str(), "wb")) {
         fwrite(buf.data(), 1, n, f);
@@ -134,7 +134,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         NVN_LOG("shader %d no se pudo traducir: %s\n", n, out.shader.error.c_str());
         if (n < 32) {
             dump_code(out.code, "fallo" + std::to_string(n));
-            if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), "fallo" + std::to_string(n) + "_ctrl");
+            if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), "fallo" + std::to_string(n) + "_ctrl", nvn::ProgramStage::kControlBytes);
         }
         return false;
     }
@@ -145,7 +145,7 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
             char name[40];
             snprintf(name, sizeof name, "brx_%016llx", static_cast<unsigned long long>(print));
             dump_code(out.code, name);
-            if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), std::string(name) + "_ctrl");
+            if (out.control) dump_code(reinterpret_cast<uint64_t>(out.control), std::string(name) + "_ctrl", nvn::ProgramStage::kControlBytes);
         }
     }
     nvn::VkContext* c = nvn::vk();
@@ -175,7 +175,7 @@ bool nvn::ensure_translated(ProgramStage& stage) {
             uint32_t begin, end;
             memcpy(&begin, control + 0x700, 4);
             memcpy(&end, control + 0x704, 4);
-            if (end > begin && end - begin <= 0x10000) {
+            if (end > begin && end - begin <= 0x10000 && end <= code_bound(stage.code)) {  // dentro del pool del código
                 stage.constants = stage.code + begin;
                 stage.constants_size = end - begin;
             }
@@ -199,8 +199,20 @@ VkShaderModule nvn::geometry_variant(ProgramStage& stage, uint64_t previous_stor
 
 void nvn::dump_stage_code(const ProgramStage& stage, const std::string& name) {
     dump_code(stage.code, name);
-    if (stage.control) dump_code(reinterpret_cast<uint64_t>(stage.control), name + "_ctrl");
+    if (stage.control) dump_code(reinterpret_cast<uint64_t>(stage.control), name + "_ctrl", nvn::ProgramStage::kControlBytes);
 }
+
+namespace {
+// Los módulos de una etapa: el principal y las variantes de geometry (antes las variantes no se destruían nunca).
+void destroy_modules(nvn::ProgramStage& s) {
+    VkDevice device = nvn::vk()->device;
+    if (s.module) vkDestroyShaderModule(device, s.module, nullptr);
+    s.module = VK_NULL_HANDLE;
+    for (auto& [key, module] : s.variants)
+        if (module) vkDestroyShaderModule(device, module, nullptr);
+    s.variants.clear();
+}
+}  // namespace
 
 extern "C" {
 
@@ -210,21 +222,35 @@ nvn::Boolean nvnProgramInitialize(void* program, void*) {
 }
 void nvnProgramFinalize(void* program) {
     if (nvn::Program* p = g_programs.get(program))
-        for (nvn::ProgramStage& s : p->stages)
-            if (s.module) vkDestroyShaderModule(nvn::vk()->device, s.module, nullptr);
+        for (nvn::ProgramStage& s : p->stages) destroy_modules(s);
     g_programs.destroy(program);
 }
 
 nvn::Boolean nvnProgramSetShaders(void* program, int count, const ShaderData* stages) {
     nvn::Program* p = g_programs.get(program);
     if (!p) return 0;
-    for (nvn::ProgramStage& s : p->stages)
-        if (s.module) vkDestroyShaderModule(nvn::vk()->device, s.module, nullptr);
+    for (nvn::ProgramStage& s : p->stages) destroy_modules(s);
     p->stages.clear();
     p->stages.resize(count);
     // Solo se apunta la dirección: el juego puede terminar de escribir el código después (NVN lo lee
     // al dibujar), así que se traduce en el executor la primera vez que se enlaza.
-    for (int k = 0; k < count; k++) p->stages[k].code = stages[k].code, p->stages[k].control = stages[k].control;
+    // La sección de control sí se copia ahora (ver ProgramStage::control_copy): NVN solo la lee aquí, y leída al traducir
+    // podía ser ya la de otro fichero (el shader se habría traducido con otras constantes y otro switch).
+    for (int k = 0; k < count; k++) {
+        nvn::ProgramStage& s = p->stages[k];
+        s.code = stages[k].code;
+        if (!stages[k].control) continue;
+        s.control_copy.resize(nvn::ProgramStage::kControlBytes);
+        const size_t got = safe_copy(s.control_copy.data(), stages[k].control, s.control_copy.size());
+        if (got < s.control_copy.size()) {  // sin los campos que se leen: mejor sin traducir que con basura
+            NVN_LOG("shader en 0x%llx: sección de control legible solo %zu de %zu bytes; no se traduce\n",
+                    static_cast<unsigned long long>(s.code), got, s.control_copy.size());
+            s.control_copy.clear();
+            s.tried = true;  // ensure_translated no lo intentará: sin módulo, sus draws se saltan
+            continue;
+        }
+        s.control = s.control_copy.data();
+    }
     // Única en toda la ejecución: un Program nuevo puede reutilizar la memoria de otro ya finalizado, y las
     // cachés del ejecutor (pipelines, layouts, sets) van por (ProgramStage*, generación).
     static std::atomic<uint64_t> serial{0};

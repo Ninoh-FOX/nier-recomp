@@ -1,4 +1,4 @@
-package io.github.iamwilmar.nierport;
+package io.github.ninohfox.nierport;
 
 import android.app.Activity;
 import android.app.NativeActivity;
@@ -92,7 +92,7 @@ public final class SetupActivity extends Activity {
             }
             ask.delete();
             stamp.delete();
-            showResult(folder, saved);
+            showResult(folder, saved, true);  // rutas ya guardadas en una vez anterior
         } else if (folder != null && folder.isDirectory()) {
             scan(folder);  // movió algo desde la última vez
         } else {
@@ -179,13 +179,14 @@ public final class SetupActivity extends Activity {
             }
             String failure = error;
             runOnUiThread(() -> {
-                showResult(dir, r);
+                showResult(dir, r, failure == null);  // sin las rutas guardadas no se puede iniciar
                 if (failure != null) text("✗  " + failure);
             });
         }, "BuscarJuego").start();
     }
 
-    private void showResult(File dir, DumpScanner.Result r) {
+    // canStart: las rutas y la carpeta quedaron guardadas (sin ellas el juego no encontraría sus ficheros).
+    private void showResult(File dir, DumpScanner.Result r, boolean canStart) {
         browsing = null;
         clear(Game.NAME);
         text(dir.getPath());
@@ -210,7 +211,7 @@ public final class SetupActivity extends Activity {
         Button change = new Button(this);
         change.setText(r.ready() ? tr("Cambiar carpeta", "Change folder") : tr("Elegir otra carpeta", "Choose another folder"));
         change.setOnClickListener(v -> showBrowser(dir));
-        if (r.ready()) {
+        if (r.ready() && canStart) {
             Button start = new Button(this);
             start.setText(tr("Iniciar juego", "Start game"));
             start.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);

@@ -79,9 +79,13 @@ void* game_thread(void*) {
         for (size_t k = 0; k < count; k++)
             if (ctors[k] && ctors[k] != ~uint64_t{0}) reinterpret_cast<VoidFn>(ctors[k])();
     }
-    printf("→ nnMain\n");
-    game_fn<VoidFn>(g_main, "nnMain")();
-    printf("nnMain volvió\n");
+    if (auto main_fn = game_fn<VoidFn>(g_main, "nnMain")) {
+        printf("→ nnMain\n");
+        main_fn();
+        printf("nnMain volvió\n");
+    } else {
+        printf("main no exporta nnMain\n");
+    }
     g_done = true;
     return nullptr;
 }

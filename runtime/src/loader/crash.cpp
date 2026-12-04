@@ -41,11 +41,15 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
     const uint64_t page = reinterpret_cast<uint64_t>(info->si_addr) & ~uint64_t{0xFFF};
     uint64_t expected = page;
     const bool watched = sig == SIGSEGV && page && g_watch_page.compare_exchange_strong(expected, 0);
+    const bool snapshot = sig == SIGUSR2 || watched;  // se vuelca y el juego sigue
+    // Volcar usa stdio, que no es seguro en un manejador: si el hilo caído tenía su candado, esto se quedaría bloqueado.
+    // En un crash (y solo entonces: tras una instantánea el juego sigue), SIGALRM (acción por defecto: terminar) asegura
+    // la salida aunque el volcado no acabe.
+    if (!snapshot) alarm(3);
     if (watched) {
         mprotect(reinterpret_cast<void*>(page), 4096, PROT_READ | PROT_WRITE);
         fprintf(out, "\n=== ACCESO VIGILADO a %p a los %.1f s\n", info->si_addr, elapsed());
     }
-    bool snapshot = sig == SIGUSR2 || watched;
     if (sig == SIGUSR2)
         fprintf(out, "\n=== INSTANTÁNEA a los %.1f s\n", elapsed());
     else if (!watched)
@@ -72,11 +76,33 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
 
 }  // namespace
 
+namespace {
+// La pila alternativa de cada hilo es suya: al terminar el hilo se deshabilita y se suelta (antes se perdían 256 KB por
+// cada hilo que el juego creaba y cerraba).
+struct AltStack {
+    void* base = nullptr;
+    ~AltStack() {
+        if (!base) return;
+        stack_t off{};
+        off.ss_flags = SS_DISABLE;
+        if (sigaltstack(&off, nullptr) == 0) munmap(base, kAltStack);
+    }
+};
+thread_local AltStack t_altstack;
+}  // namespace
+
 void install_thread_altstack() {
+    if (t_altstack.base) return;
+    void* base = mmap(nullptr, kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return;  // sin pila propia: un desbordamiento de pila no se podrá volcar
     stack_t ss{};
-    ss.ss_sp = mmap(nullptr, kAltStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ss.ss_sp = base;
     ss.ss_size = kAltStack;
-    sigaltstack(&ss, nullptr);
+    if (sigaltstack(&ss, nullptr) != 0) {
+        munmap(base, kAltStack);
+        return;
+    }
+    t_altstack.base = base;
 }
 
 void watch_writes(uint64_t addr) {

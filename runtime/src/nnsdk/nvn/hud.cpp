@@ -121,7 +121,7 @@ bool read_touch(Touch* t) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Solo en las APKs publicadas (io.github.iamwilmar.*): "Guardar reporte" y los avisos de versión. Ninguna de las dos manda
+// Solo en las APKs publicadas (io.github.ninohfox.*): "Guardar reporte" y los avisos de versión. Ninguna de las dos manda
 // nada a un servidor nuestro: el reporte se queda en la carpeta del juego y quien juega decide si lo adjunta a un issue;
 // el aviso solo pregunta a la API pública de GitHub (sin clave) cuál es la última release.
 
@@ -137,11 +137,11 @@ const std::string& package_name() {
     return name;
 }
 bool published_app() {
-    static const bool published = package_name().rfind("io.github.iamwilmar.", 0) == 0;
+    static const bool published = package_name().rfind("io.github.ninohfox.", 0) == 0;
     return published;
 }
-// El repo de este fork, Ninoh-FOX/<juego>-recomp, del paquete io.github.iamwilmar.<juego>port (el paquete es el del
-// port original, para instalarse encima; los avisos y "Descargar" van a las releases del fork).
+// El repo de este fork, Ninoh-FOX/<juego>-recomp, del paquete io.github.ninohfox.<juego>port: los avisos y "Descargar"
+// van a las releases del fork.
 std::string github_repo() {
     std::string name = package_name().substr(package_name().rfind('.') + 1);
     if (name.size() > 4 && name.compare(name.size() - 4, 4, "port") == 0) name.resize(name.size() - 4);
@@ -310,7 +310,13 @@ struct JavaThread {
             if (vm->AttachCurrentThread(&env, &args) == JNI_OK) attached = true;
             else env = nullptr;
         }
-        if (env && env->PushLocalFrame(64) != JNI_OK) env->ExceptionClear();
+        // Sin marco de referencias locales no se usa (env queda nulo): el destructor no saca lo que no se metió.
+        if (env && env->PushLocalFrame(64) != JNI_OK) {
+            env->ExceptionClear();
+            if (attached) vm->DetachCurrentThread();
+            env = nullptr;
+            attached = false;
+        }
     }
     ~JavaThread() {
         if (!env) return;
@@ -363,6 +369,17 @@ struct JavaThread {
         jobject connection = env->CallObjectMethod(u, env->GetMethodID(url_class, "openConnection", "()Ljava/net/URLConnection;"));
         if (failed() || !connection) return body;
         jclass http = env->FindClass("java/net/HttpURLConnection");
+        if (failed() || !http) return body;
+        // Toda salida desde aquí cierra la conexión.
+        struct Disconnect {
+            JavaThread& t;
+            jobject connection;
+            jclass http;
+            ~Disconnect() {
+                t.env->CallVoidMethod(connection, t.env->GetMethodID(http, "disconnect", "()V"));
+                t.failed();
+            }
+        } disconnect{*this, connection, http};
         env->CallVoidMethod(connection, env->GetMethodID(http, "setConnectTimeout", "(I)V"), 10000);
         env->CallVoidMethod(connection, env->GetMethodID(http, "setReadTimeout", "(I)V"), 10000);
         env->CallVoidMethod(connection, env->GetMethodID(http, "setRequestProperty", "(Ljava/lang/String;Ljava/lang/String;)V"),
@@ -379,7 +396,9 @@ struct JavaThread {
                 jclass in_class = env->FindClass("java/io/InputStream");
                 jmethodID read = env->GetMethodID(in_class, "read", "([BII)I");
                 jbyteArray buf = env->NewByteArray(16384);
-                for (jint n; body.size() < 512 * 1024 && (n = env->CallIntMethod(in, read, buf, 0, 16384)) >= 0 && !failed();) {
+                for (jint n; body.size() < 512 * 1024 && buf;) {
+                    n = env->CallIntMethod(in, read, buf, 0, 16384);
+                    if (failed() || n < 0) break;  // la excepción se mira antes que el valor
                     const size_t at = body.size();
                     body.resize(at + static_cast<size_t>(n));
                     env->GetByteArrayRegion(buf, 0, n, reinterpret_cast<jbyte*>(body.data() + at));
@@ -389,8 +408,6 @@ struct JavaThread {
                 failed();
             }
         }
-        env->CallVoidMethod(connection, env->GetMethodID(http, "disconnect", "()V"));
-        failed();
         return body;
     }
     // Abre una URL en el navegador.
@@ -1052,10 +1069,10 @@ private:
             bool on;
         };
         const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
-                           {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
-                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_},
-                           {"DLC GRATUITO", "FREE DLC", "AL ABRIR LA APP", "AT NEXT START", dlc_},
-                           {"LSFG 60 FPS", "LSFG 60 FPS", "CON LOSSLESS.DLL", "WITH LOSSLESS.DLL", lsfg_}};
+                           {"MODO TV", "TV MODE", "NECESITA REINICIAR", "NEEDS RESTART", tv_},
+                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "NECESITA REINICIAR", "NEEDS RESTART", choose_folder_},
+                           {"DLC GRATUITO", "FREE DLC", "NECESITA REINICIAR", "NEEDS RESTART", dlc_},
+                           {"LSFG 60 FPS", "LSFG 60 FPS", "NECESITA REINICIAR", "NEEDS RESTART", lsfg_}};
         RowId ids[8];
         const int count = rows(ids), row_h = row_height(count, h);
         int y = kPanelHeader;
@@ -1096,8 +1113,20 @@ private:
         // Al pie, cómo se cierra.
         text(margin, h - 70, 3, es ? "TOCA FUERA PARA CERRAR" : "TAP OUTSIDE TO CLOSE", kDim);
     }
+    // El lote entero o nada: si algo falla, se suelta lo creado en esta llamada y `buffers` sigue vacío (un lote a medias
+    // se indexaría fuera de rango).
     bool create(std::vector<Buffer>& buffers, uint32_t width, uint32_t height, uint32_t count = kRing) {
         VkContext* c = vk();
+        std::vector<Buffer> made;
+        const auto release = [&](Buffer& b) {
+            if (b.memory) vkFreeMemory(c->device, b.memory, nullptr);  // también lo desmapea
+            if (b.buffer) vkDestroyBuffer(c->device, b.buffer, nullptr);
+        };
+        const auto give_up = [&](Buffer& b) {
+            release(b);
+            for (Buffer& m : made) release(m);
+            return fail();
+        };
         for (uint32_t k = 0; k < count; k++) {
             Buffer b;
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -1105,17 +1134,25 @@ private:
             bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
             VkMemoryRequirements req;
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-            if (vkCreateBuffer(c->device, &bi, nullptr, &b.buffer) != VK_SUCCESS) return fail();
+            if (vkCreateBuffer(c->device, &bi, nullptr, &b.buffer) != VK_SUCCESS) {
+                b.buffer = VK_NULL_HANDLE;
+                return give_up(b);
+            }
             vkGetBufferMemoryRequirements(c->device, b.buffer, &req);
             ai.allocationSize = req.size;
             ai.memoryTypeIndex =
                 find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-            if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c->device, &ai, nullptr, &b.memory) != VK_SUCCESS ||
-                vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS ||
+            if (ai.memoryTypeIndex == UINT32_MAX) return give_up(b);
+            if (vkAllocateMemory(c->device, &ai, nullptr, &b.memory) != VK_SUCCESS) {
+                b.memory = VK_NULL_HANDLE;
+                return give_up(b);
+            }
+            if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS ||
                 vkMapMemory(c->device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.data) != VK_SUCCESS)
-                return fail();
-            buffers.push_back(b);
+                return give_up(b);
+            made.push_back(b);
         }
+        buffers = std::move(made);
         return true;
     }
     bool fail() {

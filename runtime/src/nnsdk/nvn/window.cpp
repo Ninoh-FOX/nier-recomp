@@ -63,6 +63,33 @@ void destroy_swapchain(nvn::Window& w) {
     w.images.clear();
 }
 
+// La ventana nativa en uso, con una referencia propia: si Android la retira mientras el presentador aún la usa (o la
+// espera de TERM_WINDOW vence), el objeto sigue vivo y Vulkan solo da errores de superficie, no un puntero colgante.
+// La ventana publicada por el loader y su serial, leídos juntos bajo window_lock, ya con una referencia nuestra (la suelta
+// el destructor).
+struct PublishedWindow {
+    ANativeWindow* p = nullptr;
+    uint32_t serial = 0;
+    explicit PublishedWindow(NnsdkWindow& state) {
+        std::lock_guard lock(state.window_lock);
+        p = static_cast<ANativeWindow*>(state.window.load(std::memory_order_acquire));
+        serial = state.serial.load(std::memory_order_acquire);
+        if (p) ANativeWindow_acquire(p);
+    }
+    ~PublishedWindow() {
+        if (p) ANativeWindow_release(p);
+    }
+    PublishedWindow(const PublishedWindow&) = delete;
+    PublishedWindow& operator=(const PublishedWindow&) = delete;
+};
+
+void hold_native_window(nvn::Window& w, void* now) {
+    if (now == w.native_window) return;
+    if (now) ANativeWindow_acquire(static_cast<ANativeWindow*>(now));
+    if (w.native_window) ANativeWindow_release(static_cast<ANativeWindow*>(w.native_window));
+    w.native_window = now;
+}
+
 // Si falla, no deja nada a medias y no lanza: quien llama decide (al iniciar, la entrada de NVN; al volver, el presentador).
 VkResult create_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
@@ -272,31 +299,58 @@ LsfgPacer g_lsfg_pacer;
 
 // La ventana de Android cambió (la app se fue a segundo plano o volvió; ver NnsdkWindow): se suelta el swapchain y la
 // superficie de la vieja y, si hay una nueva, se crean en ella. Antes, al volver del escritorio la pantalla se quedaba
-// en negro (se seguía presentando en la ventana destruida).
+// en negro (se seguía presentando en la ventana destruida). También rehace el de la misma ventana si dejó de valer o no
+// se pudo crear (w.recreate): un intento por segundo, para no esperar a la cola en cada frame si sigue fallando.
 void follow_native_window(nvn::Window& w) {
     NnsdkWindow* state = nnsdk::host().window_state;
     if (!state) return;
-    const uint32_t serial = state->serial.load(std::memory_order_acquire);
-    if (serial == state->done.load(std::memory_order_relaxed)) return;
-    void* now = state->window.load(std::memory_order_acquire);
+    // Salida rápida sin candado (el frame normal); si hay algo que hacer, puntero y serial se leen juntos.
+    const bool changed = state->serial.load(std::memory_order_acquire) != state->done.load(std::memory_order_relaxed);
+    static std::chrono::steady_clock::time_point retry_at{};
+    if (!changed && (!w.recreate || std::chrono::steady_clock::now() < retry_at)) return;
+    const PublishedWindow published(*state);
+    const uint32_t serial = published.serial;
+    // Si Android cambia la ventana mientras se espera a la GPU o se crea el swapchain, esto se deja para el frame siguiente
+    // (sin confirmar el serial): no se adopta ni se presenta en una ventana que ya se ha retirado.
+    auto superseded = [&] { return state->serial.load(std::memory_order_acquire) != serial; };
+    void* now = published.p;
     nvn::VkContext* c = nvn::vk();
-    if (now != w.native_window || !w.swapchain) {
+    if (now != w.native_window || !w.swapchain || w.recreate) {
         {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             if (const VkResult idle = vkQueueWaitIdle(c->queue); idle != VK_SUCCESS)  // lo presentado en la vieja, terminado antes de soltarla
                 nvn::gpu_fatal(idle, "vkQueueWaitIdle");
         }
         destroy_swapchain(w);
-        w.native_window = now;
+        if (superseded()) return;  // sin swapchain este frame no se presenta
+        const bool same = now == w.native_window;
+        hold_native_window(w, now);
+        w.recreate = false;
         if (now) {
             const VkResult made = create_swapchain(w);
             if (made == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(made, "swapchain de la ventana nueva");
-            NVN_LOG("ventana nueva: swapchain %s\n", made == VK_SUCCESS ? "creado" : "sin crear");
+            if (superseded()) {  // ya no es la publicada: fuera (su referencia la suelta el próximo cambio)
+                destroy_swapchain(w);
+                w.recreate = false;
+                return;
+            }
+            w.recreate = made != VK_SUCCESS;  // se reintenta dentro de un segundo
+            retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            NVN_LOG("%s: swapchain %s\n", same ? "misma ventana" : "ventana nueva", made == VK_SUCCESS ? "creado" : "sin crear");
         } else {
             NVN_LOG("sin ventana (segundo plano): no se presenta\n");
         }
     }
-    state->done.store(serial, std::memory_order_release);
+    if (changed) state->done.store(serial, std::memory_order_release);
+}
+
+// Lo que devuelve adquirir o presentar: si el swapchain ya no sirve, se rehace en el próximo present (SUBOPTIMAL no:
+// Android lo da en cada frame porque se presenta sin pretransformar, a propósito).
+void nvn::note_swapchain_result(Window& w, VkResult r) {
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
+        if (!w.recreate) NVN_LOG("swapchain: %s: se rehará\n", vk_result_name(r));
+        w.recreate = true;
+    }
 }
 
 void nvn::present(Window& w, int index) {
@@ -316,7 +370,7 @@ void nvn::present(Window& w, int index) {
         static clock::time_point next = clock::now();
         static int logged_interval = 0;
         const bool fps60 = NVN_FLAG("60fps");
-        const int interval = fps60 ? 1 : std::max(w.present_interval, 1);
+        const int interval = fps60 ? 1 : std::max(w.present_interval.load(), 1);
         if (interval != logged_interval) {
             NVN_LOG("ritmo de presentación: intervalo %d%s\n", interval, fps60 ? " (forzado por <datos>/60fps)" : "");
             logged_interval = interval;
@@ -350,6 +404,7 @@ void nvn::present(Window& w, int index) {
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         if (r == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(r, "vkAcquireNextImageKHR");
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
+        note_swapchain_result(w, r);
         return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
     }
     if (const VkResult reset = vkResetFences(c->device, 1, &slot.done); reset != VK_SUCCESS) nvn::gpu_fatal(reset, "vkResetFences (presentador)");
@@ -420,7 +475,9 @@ void nvn::present(Window& w, int index) {
     {
         std::lock_guard queue_lock(vk_queue_mutex());
         nvn::gpu_check();
-        if (vkQueuePresentKHR(c->queue, &pi) == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(VK_ERROR_DEVICE_LOST, "vkQueuePresentKHR");
+        const VkResult shown = vkQueuePresentKHR(c->queue, &pi);
+        if (shown == VK_ERROR_DEVICE_LOST) nvn::gpu_fatal(shown, "vkQueuePresentKHR");
+        note_swapchain_result(w, shown);
     }
     executor_lock.lock();  // el frame del ejecutor y sus volcados
     debug_dump_frame(t);
@@ -457,9 +514,9 @@ void nvnWindowBuilderSetTextures(WindowBuilder* b, int count, void* const* textu
 
 nvn::Boolean nvnWindowInitialize(void* window, const WindowBuilder* b) {
     nvn::Window& w = nvn::g_windows.create(window);
-    w.native_window = b->native_window;
+    hold_native_window(w, b->native_window);
     w.present_interval = b->present_interval;
-    NVN_LOG("ventana con intervalo de presentación %d\n", w.present_interval);
+    NVN_LOG("ventana con intervalo de presentación %d\n", w.present_interval.load());
     w.textures.assign(b->textures, b->textures + b->texture_count);
     VkResult made;
     {
@@ -469,10 +526,29 @@ nvn::Boolean nvnWindowInitialize(void* window, const WindowBuilder* b) {
     if (made == VK_ERROR_DEVICE_LOST) nvn::gpu_failed_at_entry(made, "nvnWindowInitialize");
     return made == VK_SUCCESS ? 1 : 0;
 }
-void nvnWindowFinalize(void* window) { nvn::g_windows.destroy(window); }
+// Lo de Vulkan de la ventana se suelta con todo terminado: los presents ya encolados (la cola guarda un Window*) y la GPU.
+// Es una entrada de NVN: no lanza (con la GPU caída, la ventana se suelta sin tocar Vulkan).
+void nvnWindowFinalize(void* window) {
+    std::unique_ptr<nvn::Window> w = nvn::retire_window(window);  // sin presents suyos admitidos ni por admitir
+    std::lock_guard present_lock(g_present_mutex);
+    if (!w) return;
+    // La referencia a la ventana nativa se suelta en cualquier salida (también con la GPU caída: no toca Vulkan).
+    struct Release {
+        nvn::Window& w;
+        ~Release() { hold_native_window(w, nullptr); }
+    } release{*w};
+    if (!nvn::vk() || nvn::gpu_failed()) return;
+    VkResult idle;
+    {
+        std::lock_guard queue_lock(nvn::vk_queue_mutex());
+        idle = vkQueueWaitIdle(nvn::vk()->queue);
+    }
+    if (idle != VK_SUCCESS) return nvn::gpu_failed_at_entry(idle, "nvnWindowFinalize");
+    destroy_swapchain(*w);
+}
 int nvnWindowGetPresentInterval(const void* window) {
     nvn::Window* w = nvn::g_windows.get(window);
-    return w ? w->present_interval : 1;
+    return w ? w->present_interval.load() : 1;
 }
 void nvnWindowSetPresentInterval(void* window, int interval) {
     static int last = -1;

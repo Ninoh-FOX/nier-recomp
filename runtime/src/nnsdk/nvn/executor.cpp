@@ -210,6 +210,17 @@ uint64_t content_hash(const Texture& t) {
 // ¿Hay que resubirla? Con los texels quietos (nvnTextureWriteTexels).
 // Lightmaps de Enlighten (2DArray RGBA8/RGBA16F block-linear): se suben por rectángulos de lo escrito con WriteTexels. Su cambio
 // se detecta con sample_ref (lo subido), no con el hash: tras un rectángulo, el resto de la memoria no se ha transferido.
+const char* debug_var(const char* var, uint64_t frame);  // DEPURACIÓN, más abajo
+
+// Eventos de memoria del juego (note_memory_event), de cualquier hilo, hasta que el ejecutor los aplique.
+struct MemoryEventEntry {
+    MemoryEvent kind;
+    uint64_t address, size;
+};
+std::mutex g_memory_events_m;
+std::vector<MemoryEventEntry> g_memory_events;
+std::atomic<bool> g_memory_events_pending{false};
+
 bool rect_eligible(const Texture& t) {
     const TextureLayout& L = t.layout;
     if (L.linear || t.desc.target != kTarget2DArray || L.block_w != 1 || L.block_h != 1) return false;
@@ -594,6 +605,21 @@ public:
         full_ = false;
         reset_frame_ = frame;
     }
+    // La memoria [address, address+size) se ha liberado o vuelto a crear como pool: sus entradas se olvidan (con la huella
+    // muestreada de los rangos grandes, otro contenido en la misma dirección podía pasar por el de antes). Entre envíos.
+    size_t forget(uint64_t address, uint64_t size) {
+        size_t n = 0;
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            const uint64_t start = it->first.first, len = it->first.second & ((uint64_t{1} << 56) - 1);
+            if (start < address + size && address < start + len) {
+                it = entries_.erase(it);
+                n++;
+            } else {
+                ++it;
+            }
+        }
+        return n;
+    }
     // Menor y mayor índice (sin el de reinicio de primitiva); sin ninguno, lo > hi.
     static void index_range(const uint8_t* p, size_t size, int type, uint32_t* lo, uint32_t* hi) {
         uint32_t a = ~0u, b = 0;
@@ -923,6 +949,7 @@ private:
     };
     TilerOptions opt_;
     void read_flags();
+    void apply_memory_events();
     // Lo que se está reproduciendo en run() (cada run() con su número) y el comando en curso: la mirada adelante de
     // los pases recorre lo que queda.
     const std::vector<const CommandList*>* run_lists_ = nullptr;
@@ -1656,6 +1683,7 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     prof_timing_ = frame_ % kProfileEvery == 0 && NVN_FLAG("registro");  // los tiempos por draw, solo depurando
     if (prof_timing_ && prof_timed_frame_ != frame_) prof_timed_frame_ = frame_, prof_timed_frames_++;
     read_flags();
+    apply_memory_events();
     begin();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
     run_serial_++;
@@ -1665,6 +1693,48 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     run_lists_ = nullptr;
     finish();
     prof_run_us_ += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Un pool creado o liberado: lo que el ejecutor guardaba de ese rango era de la memoria anterior. Las copias en la GPU
+// (overlays: lo que escribieron los compute y los geometry shaders) se tiran y se rehacen desde la memoria del juego si
+// se vuelven a usar; la caché de vértices olvida sus entradas. Antes sobrevivían: al cargar una partida el juego libera
+// un pool (8 MB) y vuelve a usar esa memoria; lo nuevo coincidía en la huella con lo de cuando se creó la copia (la GPU
+// nunca escribe en la memoria del juego) y seguía mandando lo que calculó la GPU antes: la pared de roca del campamento
+// salía negra hasta reiniciar, en casi la mitad de las cargas.
+void Executor::apply_memory_events() {
+    if (!g_memory_events_pending.load(std::memory_order_acquire)) return;
+    std::vector<MemoryEventEntry> events;
+    {
+        std::lock_guard lock(g_memory_events_m);
+        events.swap(g_memory_events);
+        g_memory_events_pending.store(false, std::memory_order_relaxed);
+    }
+    static int logged = 0;
+    for (const MemoryEventEntry& e : events) {
+        size_t dropped = 0;
+        // Un overlay mide menos de kStagingChunk: los que empiezan antes no llegan a este rango.
+        for (auto it = overlays_.lower_bound(e.address > kStagingChunk ? e.address - kStagingChunk : 0);
+             it != overlays_.end() && it->first < e.address + e.size;) {
+            if (e.address < it->first + it->second.size) {
+                it = erase_overlay(it);
+                dropped++;
+            } else {
+                ++it;
+            }
+        }
+        const size_t forgotten = buffer_cache_.forget(e.address, e.size);
+        // Las sustituciones de la compactación (argumentos de 20 bytes -> el draw del pre-pase, con sus índices) también van
+        // por dirección: fuera las que tengan los argumentos o los índices en ese rango.
+        auto inside = [&](uint64_t a, uint64_t n) { return a && a < e.address + e.size && e.address < a + n; };
+        for (auto it = culled_draws_.begin(); it != culled_draws_.end();)
+            it = inside(it->first, 20) || inside(it->second.draw.index_address, 1) ? culled_draws_.erase(it) : std::next(it);
+        if ((dropped || forgotten) && logged < 40) {
+            logged++;
+            NVN_LOG("memoria: pool %s %#llx+%llu: %zu copias en la GPU tiradas, %zu entradas de la caché de vértices olvidadas\n",
+                    e.kind == MemoryEvent::PoolInitialize ? "creado" : "liberado", static_cast<unsigned long long>(e.address),
+                    static_cast<unsigned long long>(e.size), dropped, forgotten);
+        }
+    }
 }
 
 void Executor::read_flags() {
@@ -1828,6 +1898,16 @@ void Executor::apply(const Command& c) {
             } else if constexpr (std::is_same_v<T, cmd::CopyTexture>) {
                 copy_texture(v);
             } else if constexpr (std::is_same_v<T, cmd::CopyBufferToTexture>) {
+                // Solo invalida: se resube desde la memoria de la textura (el origen no se lee). Las primeras se anotan
+                // en el log para saber si el juego lo usa (p. ej. al cargar) y con qué.
+                static int logged = 0;
+                if (logged < 20) {
+                    logged++;
+                    NVN_LOG("CopyBufferToTexture %d: origen %#llx -> textura %dx%d formato 0x%x, región %d,%d,%d %dx%dx%d%s\n",
+                            logged, static_cast<unsigned long long>(v.src), v.dst ? v.dst->desc.width : 0,
+                            v.dst ? v.dst->desc.height : 0, v.dst ? v.dst->desc.format : 0, v.region.x, v.region.y, v.region.z,
+                            v.region.width, v.region.height, v.region.depth, logged == 20 ? " (no se anotan más)" : "");
+                }
                 if (v.dst) v.dst->uploaded = false;  // se resube desde su memoria al usarla
             } else if constexpr (std::is_same_v<T, cmd::Barrier>) {
                 nvn_barrier(v.bits);
@@ -1923,7 +2003,11 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (VkResult r = vkCreateImage(c->device, &ii, nullptr, &t.image); r != VK_SUCCESS) {
         NVN_LOG("vkCreateImage %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(r));
-        t.vk_failed = true;
+        t.image = VK_NULL_HANDLE;
+        // Sin memoria (un pico al cargar una zona o una partida): como si faltara la de la imagen, se reintenta en un
+        // segundo. Antes se daba por perdida y la textura no volvía a salir hasta reiniciar la app.
+        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) t.retry_frame = frame_ + 30;
+        else t.vk_failed = true;
         return false;
     }
     VkMemoryRequirements req;
@@ -1936,13 +2020,22 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
         t.retry_frame = frame_ + 30;  // sin memoria ahora: se reintenta en un segundo, no se da por perdida
         return false;
     }
+    if (const VkResult bound = vkBindImageMemory(c->device, t.image, t.memory.memory, t.memory.offset); bound != VK_SUCCESS) {
+        NVN_LOG("vkBindImageMemory %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(bound));
+        if (bound == VK_ERROR_DEVICE_LOST) gpu_fatal(bound, "vkBindImageMemory");
+        vkDestroyImage(c->device, t.image, nullptr);
+        t.image = VK_NULL_HANDLE;
+        gpu_free(t.memory);
+        t.memory = {};
+        t.retry_frame = frame_ + 30;  // como sin memoria: se reintenta
+        return false;
+    }
     t.gpu_bytes = req.size;
     g_texture_gpu_bytes += req.size;
     g_texture_gpu_images++;
     if (++allocations_ % 500 == 0)
         NVN_LOG("%u imágenes creadas; vivas %llu, %llu MB\n", allocations_, (unsigned long long)g_texture_gpu_images.load(),
                 (unsigned long long)(g_texture_gpu_bytes.load() >> 20));
-    vkBindImageMemory(c->device, t.image, t.memory.memory, t.memory.offset);
     t.vk_format = format;
     t.aspect = depth ? (VK_IMAGE_ASPECT_DEPTH_BIT | (has_stencil(format) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0))
                      : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -2008,6 +2101,40 @@ void Executor::upload(Texture& t) {
         }
     }
     const size_t level_count = L.levels.size();
+    // La referencia de lo subido se toma ANTES de copiar al staging (como el hash): si el juego escribe en la memoria de la
+    // textura mientras tanto (el hilo de carga, sin pasar por WriteTexels), la referencia se queda con lo viejo y la
+    // próxima comprobación ve el cambio y la resube. Tomada después, la GPU podía quedarse con datos a medias y la
+    // referencia con los nuevos: el cambio no se veía nunca (lightmaps negros hasta reiniciar). Se aplica al final, solo
+    // si la subida se preparó entera.
+    std::vector<uint8_t> fresh_ref;
+    struct RefPatch {
+        size_t at, len, from;  // destino en sample_ref, bytes, origen en patch_bytes
+    };
+    std::vector<RefPatch> patches;
+    std::vector<uint8_t> patch_bytes;
+    if (eligible && !partial) {  // subida entera: la referencia es toda la memoria
+        fresh_ref.resize(sample_bytes(L.total_size()));
+        size_t r = 0;
+        for_each_sample(L.total_size(), [&](size_t off, size_t n) {
+            memcpy(fresh_ref.data() + r, t.storage + off, n);
+            r += n;
+        });
+    } else if (rects) {  // solo lo que va en estos rectángulos; los aplazados conservan su referencia
+        std::vector<uint8_t> layer_taken(L.layers);
+        for (size_t at : taken) layer_taken[at / level_count] = 1;
+        // Solo cambian las muestras distintas de la referencia en capas con algún rectángulo de esta subida.
+        for_each_sample_segment(
+            t,
+            [&](size_t off, size_t n, size_t r) {
+                return layer_taken[off / L.layer_size] && memcmp(t.storage + off, t.sample_ref.data() + r, n) != 0;
+            },
+            [&](size_t o, size_t len, size_t r, size_t layer, int level, uint32_t x, uint32_t y) {
+                const auto [a, b] = rect_part(t, o, len, layer, level, x, y, &chosen);
+                if (a >= b) return;
+                patches.push_back({r + a, b - a, patch_bytes.size()});
+                patch_bytes.insert(patch_bytes.end(), t.storage + o + a, t.storage + o + b);
+            });
+    }
     auto wanted = [&](uint32_t layer, uint32_t level) {
         return !partial || chosen[layer * level_count + level];
     };
@@ -2063,26 +2190,10 @@ void Executor::upload(Texture& t) {
         // Depende solo del layout, así que no se reintenta cada frame.
         t.sample_ref.clear();
         t.sample_ref.shrink_to_fit();
-    } else if (eligible && !partial) {  // subida entera: la referencia es toda la memoria ahora
-        t.sample_ref.resize(sample_bytes(L.total_size()));
-        size_t r = 0;
-        for_each_sample(L.total_size(), [&](size_t off, size_t n) {
-            memcpy(t.sample_ref.data() + r, t.storage + off, n);
-            r += n;
-        });
-    } else if (rects) {  // solo lo que va en estos rectángulos; los aplazados conservan su referencia
-        std::vector<uint8_t> layer_taken(L.layers);
-        for (size_t at : taken) layer_taken[at / level_count] = 1;
-        // Solo cambian las muestras distintas de la referencia en capas con algún rectángulo de esta subida.
-        for_each_sample_segment(
-            t,
-            [&](size_t off, size_t n, size_t r) {
-                return layer_taken[off / L.layer_size] && memcmp(t.storage + off, t.sample_ref.data() + r, n) != 0;
-            },
-            [&](size_t o, size_t len, size_t r, size_t layer, int level, uint32_t x, uint32_t y) {
-                const auto [a, b] = rect_part(t, o, len, layer, level, x, y, &chosen);
-                if (a < b) memcpy(t.sample_ref.data() + r + a, t.storage + o + a, b - a);
-            });
+    } else if (eligible && !partial) {  // la referencia tomada antes de copiar
+        t.sample_ref = std::move(fresh_ref);
+    } else if (rects) {
+        for (const RefPatch& p : patches) memcpy(t.sample_ref.data() + p.at, patch_bytes.data() + p.from, p.len);
     }
     if (partial) {
         for (size_t at : taken) t.texel_dirty[at] = {};
@@ -2885,8 +2996,9 @@ bool Executor::resolve_texture(Stage s, const Resource& r, Texture*& tex, Textur
             hex += " | fin " + std::to_string(reinterpret_cast<uintptr_t>(tex->storage + n)) + " no-cero " + std::to_string(nz) + "/" + std::to_string(n) + " media " + std::to_string(n ? sum / n : 0) +
                    " max " + std::to_string(mx);
         }
-        if (tex && frame_ == trace_frame_ && getenv("NIER_VOLCAR_TEX") &&  // DEPURACIÓN: volcar esas texturas
-            (std::string(",") + getenv("NIER_VOLCAR_TEX") + ",").find("," + std::to_string(texture_id) + ",") != std::string::npos &&
+        const char* dump_list = frame_ == trace_frame_ ? debug_var("NIER_VOLCAR_TEX", trace_frame_) : nullptr;
+        if (tex && dump_list &&  // DEPURACIÓN: volcar esas texturas
+            (std::string(",") + dump_list + ",").find("," + std::to_string(texture_id) + ",") != std::string::npos &&
             std::find(tex_dumps_.begin(), tex_dumps_.end(), std::make_pair(tex, texture_id)) == tex_dumps_.end())
             tex_dumps_.emplace_back(tex, texture_id);
         NVN_LOG("  textura id %u (handle 0x%llx, sampler %u): %s %dx%dx%d target %d niveles %d capas %u formato 0x%x flags 0x%x storage %p subida %d gpu %d %s\n",
@@ -3449,6 +3561,12 @@ void Executor::draw(const cmd::Draw& in) {
             textures.push_back(b);
         }
     }
+    // DEPURACIÓN: NIER_VOLCAR_SHADER="a,b": el código NVN de las etapas de esos draws del frame trazado (para shadertool).
+    if (frame_ == trace_frame_ && traced_in_list("NIER_VOLCAR_SHADER"))
+        for (int s = 0; s < kStages; s++)
+            if (st_.stages[s])
+                dump_stage_code(*st_.stages[s], "draw" + std::to_string(traced_draws_) + "_" +
+                                                    nvnshader::stage_name(static_cast<Stage>(s)));
     // DEPURACIÓN: los shaders que muestrean una LUT de color (256x16), una vez cada uno, con sus samplers.
     if (frame_ == trace_frame_)
     for (const Bound& b : textures) {
@@ -3472,7 +3590,7 @@ void Executor::draw(const cmd::Draw& in) {
             end_render_pass();
             st_.rt_dirty = true;
             if (tex->layers > 1) {  // cubemaps y arrays: cada capa, en el mip 0 y en uno intermedio
-                for (uint32_t l = 0; l < std::min<uint32_t>(tex->layers, 6); l++) {
+                for (uint32_t l = 0; l < std::min<uint32_t>(tex->layers, 16); l++) {
                     dump(*tex, "tex" + std::to_string(id) + "_c" + std::to_string(l) + "_m0", l, 0);
                     dump(*tex, "tex" + std::to_string(id) + "_c" + std::to_string(l) + "_m" + std::to_string(tex->desc.levels / 2), l,
                          tex->desc.levels / 2);
@@ -4788,7 +4906,8 @@ public:
         work_cv_.notify_one();
         return ticket;
     }
-    void present(Window& w, int index) {
+    // La ventana se busca con m_ tomado y después de esperar hueco: retire() la saca de la tabla con ese mismo candado.
+    void present(const void* window, int index) {
         if (gpu_failed()) {  // nada que presentar: a su ritmo, hasta que se cierre
             usleep(16'000);
             return;
@@ -4796,19 +4915,28 @@ public:
         std::unique_lock lock(m_);
         if (!async()) {
             drain_locked(lock);
-            if (gpu_failed()) return;
+            Window* w = g_windows.get(window);
+            if (gpu_failed() || !w) return;
             sync_active_++;
             lock.unlock();
-            const bool ok = guarded([&] { nvn::present(w, index); });
+            const bool ok = guarded([&] { nvn::present(*w, index); });
             sync_done(ok);
             return;
         }
         start_locked();
         done_cv_.wait(lock, [&] { return presents_pending_ < 2 || gpu_failed(); });  // dos frames por delante como mucho
-        if (gpu_failed()) return;
+        Window* w = g_windows.get(window);
+        if (gpu_failed() || !w) return;
         presents_pending_++;
-        jobs_.push_back({{}, &w, index, 0});
+        jobs_.push_back({{}, w, index, 0});
         work_cv_.notify_one();
+    }
+    // Fuera de la tabla con m_ tomado (no se admite ningún present más) y con todo lo admitido ya terminado.
+    std::unique_ptr<Window> retire(const void* window) {
+        std::unique_lock lock(m_);
+        std::unique_ptr<Window> w = g_windows.take(window);
+        drain_locked(lock);
+        return w;
     }
     // Despierta a todo el que espere: sus condiciones miran gpu_failed().
     void fail() {
@@ -4871,6 +4999,7 @@ private:
         std::lock_guard lock(m_);
         sync_active_--;
         if (!ok || gpu_failed()) wake_locked();
+        done_cv_.notify_all();  // drain_locked también espera a los síncronos
     }
     struct Job {
         std::vector<const CommandList*> lists;
@@ -4891,7 +5020,8 @@ private:
         std::thread([this] { loop(); }).detach();  // vive lo que el proceso: sin join (al salir no hay terminate)
     }
     void drain_locked(std::unique_lock<std::mutex>& lock) {
-        done_cv_.wait(lock, [&] { return (jobs_.empty() && !busy_) || (gpu_failed() && !busy_); });
+        // Lo encolado y lo que corre fuera del candado (el hilo de la cola o un envío o present síncronos).
+        done_cv_.wait(lock, [&] { return (jobs_.empty() || gpu_failed()) && !busy_ && !sync_active_; });
     }
     void run(const std::vector<const CommandList*>& lists, uint64_t ticket) {
         g_executor.run(lists);
@@ -4959,7 +5089,8 @@ SubmitQueue g_submit_queue;
 }  // namespace
 
 void execute(const std::vector<const CommandList*>& lists) { g_submit_queue.submit(lists); }
-void queue_present(Window& w, int index) { g_submit_queue.present(w, index); }
+void queue_present(const void* window, int index) { g_submit_queue.present(window, index); }
+std::unique_ptr<Window> retire_window(const void* window) { return g_submit_queue.retire(window); }
 void release_command_list(CommandList* list) { g_submit_queue.release(list); }
 
 void gpu_failed_at_entry(VkResult r, const char* where) {
@@ -4997,5 +5128,12 @@ bool blit_to_swapchain(Texture& texture, VkImage image, VkFormat format, VkExten
 }
 
 std::mutex& vk_queue_mutex() { return g_queue_mutex; }
+
+void note_memory_event(MemoryEvent kind, uint64_t address, uint64_t size) {
+    if (!address || !size) return;
+    std::lock_guard lock(g_memory_events_m);
+    g_memory_events.push_back({kind, address, size});
+    g_memory_events_pending.store(true, std::memory_order_release);
+}
 
 }  // namespace nvn

@@ -41,8 +41,11 @@ fi
 rm -rf "$STAGE"
 mkdir -p "$STAGE/lib/arm64-v8a" "$STAGE/classes"
 # Start screen (SetupActivity: find the user's game files, then start): javac + d8 into classes.dex.
-javac -Xlint:-options --release 11 -classpath "$JAR" -d "$STAGE/classes" $(find "$ROOT/android/java" -name '*.java')
-"$BT/d8" --release --min-api 30 --lib "$JAR" --output "$STAGE" $(find "$STAGE/classes" -name '*.class')
+# Lists of files by NUL-separated arrays: paths with spaces stay whole.
+mapfile -d '' JAVA_SOURCES < <(find "$ROOT/android/java" -name '*.java' -print0)
+javac -Xlint:-options --release 11 -classpath "$JAR" -d "$STAGE/classes" "${JAVA_SOURCES[@]}"
+mapfile -d '' CLASSES < <(find "$STAGE/classes" -name '*.class' -print0)
+"$BT/d8" --release --min-api 30 --lib "$JAR" --output "$STAGE" "${CLASSES[@]}"
 cp "$BUILD/libnier.so" "$BUILD/libnnsdk.so" "$STAGE/lib/arm64-v8a/"
 find "$BUILD/adrenotools" -name "*.so" -exec sh -c 'd="$1"; shift; cp "$@" "$d"' sh "$STAGE/lib/arm64-v8a/" {} +
 cp "$ROOT/third_party/turnip/libvulkan_rp5pr.so" "$STAGE/lib/arm64-v8a/"

@@ -81,7 +81,7 @@ void nvnQueuePresentTexture(void*, void* window, int index) {
             usleep(20'000);
         }
     if (NnsdkWindow* s = nnsdk::host().window_state) s->frozen = false;
-    if (nvn::Window* w = nvn::g_windows.get(window)) nvn::queue_present(*w, index);
+    nvn::queue_present(window, index);
 }
 
 nvn::Boolean nvnSyncInitialize(void* sync, void*) {

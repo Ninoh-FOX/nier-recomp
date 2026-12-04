@@ -36,8 +36,16 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.0-rp5:** fixes a world that, after loading a save, could stay dark until the app was restarted (copies of
+>   GPU-written data outlived the memory the game freed and reloaded; the port now drops the copies that overlap a
+>   memory pool when the game creates or frees it); a full review of the code (the swapchain is recreated again if that
+>   fails, the audio stream is reopened if it cannot start, short or interrupted file reads and writes are completed,
+>   `logros.bin`, crash handling, module loading; unused code was removed); the settings panel and the first-run
+>   screen follow the Android language (Spanish or English), and options that apply on the next start say *NEEDS
+>   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
+>   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.6.0-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.0-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -46,7 +54,11 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >
 > **Known limits**
 > - Some unevenness of frame pacing, as measured above.
-> - An earlier build with this driver had one recovered GPU hang whose cause is unknown; none seen since.
+> - Rare recovered GPU hangs (the kernel reports "GPU hang", the game keeps running after a brief stall): seen
+>   with 1.6.0 and during the development of 1.7.0 (about three in four hours of repeated loading in the desert camp).
+>   Their cause is still open and being investigated. In the final 2 × 8 minute runs of the released build there was
+>   none.
+> - The sun's lens flare can flicker; cause unknown.
 > - A horizontal orange streak in the flight section has not been compared with the original.
 > - Frame generation (LSFG, optional, off by default) **was tested** with this driver on 2026-12-02: it works, but
 >     - in menus it interpolates the menu together with the game, so moving the cursor or changing text can show
@@ -65,9 +77,10 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 > - The rumble strength was tuned on one Retroid Pocket 5: soft and strong hits may feel alike. Turning it off (game
 >   option or `sin_vibracion`) has not been verified on the device.
 > - Not tested on the Flip 2: there the stock driver is used unless a file `con_turnip` exists.
-> - This APK has a different signature from the original project's: to change from one to the other you must uninstall
->   first. Game files and saves live in your own folder and are not removed by that, but
->   make a backup first.
+> - Since 1.7.0-rp5 the package is `io.github.ninohfox.nierport`, so it installs **next to** 1.6.0 and earlier
+>   (and next to the original project's app) instead of updating them: choose the game folder and grant *All files
+>   access* again, do not run both at once, and uninstall the old one when the new one works. Saves and `logros.bin`
+>   stay in your game folder and are kept when you choose that same folder.
 >
 > **Extra options:** `sin_turnip` uses the stock Qualcomm driver; `con_turnip` tries Turnip on other devices;
 > `sin_vibracion` turns the rumble off. All are read at start-up.
@@ -237,9 +250,39 @@ logros de sus otras versiones y ahora se registran en el aparato, con un aviso q
 menú de pausa abierto, el botón táctil **LOGROS** bajo la pestaña *SISTEMA* abre la lista, con el aspecto y los sonidos
 de los menús del juego (títulos en el idioma elegido en los ajustes del juego; la cruceta o un toque eligen la fila, A
 enseña el título de uno bloqueado; B, Atrás o *ATRÁS* la cierran). Se guardan en `logros.bin` en la carpeta del juego; solo cuentan los
-conseguidos desde esta versión. La firma es distinta de la del original: hay que desinstalar antes de cambiar de una APK
-a otra (copia tus partidas antes). `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
+conseguidos desde esta versión. Desde la 1.7.0 el paquete es otro (`io.github.ninohfox.nierport`) y se instala junto a la app
+anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Los límites conocidos están en la nota del
 principio.
+
+### Novedades de v1.7.0-rp5
+
+- **Paquete nuevo: `io.github.ninohfox.nierport`.** Se instala como otra app, junto a la anterior
+  (`io.github.iamwilmar.nierport`), en lugar de actualizarla. La primera vez hay que volver a elegir la carpeta del
+  juego y dar el permiso de *Acceso a todos los archivos*. No abras las dos a la vez, y desinstala la vieja cuando
+  compruebes que la nueva va bien. Las partidas y `logros.bin` están en tu carpeta del juego y se conservan al elegir esa
+  misma carpeta.
+- **Mundo oscuro al cargar partida, arreglado.** En algunas cargas (cerca de la mitad, en el campamento del desierto),
+  edificios y terreno salían sin luz, como si les faltara la textura, hasta reiniciar la app. La causa: el port guarda
+  en la GPU copias de los datos que calcula la propia GPU, y algunas sobrevivían a que el juego liberara esa memoria
+  y cargara en ella otra cosa. Ahora, cuando el juego crea o libera un bloque de memoria, se tiran las copias que caen
+  en él. Probado: 22 cargas seguidas bien en las pruebas previas a la versión final (10 de 10 y 12 de 12), y la versión
+  final carga bien, también si se pulsa HOME en plena pantalla *CARGANDO* y se vuelve. Con la 1.6.0 el fallo se
+  reproducía en esa misma partida.
+- **El panel y la pantalla de inicio, en tu idioma.** El panel de ajustes y la pantalla de elegir carpeta salen en
+  español o en inglés según el idioma de Android. Las opciones que se aplican al volver a abrir la app dicen
+  *NECESITA REINICIAR*. *LSFG 60 FPS* también lo dice, aunque con la DLL presente al abrir el juego se aplica en vivo.
+- **Revisión completa del código**, buscando fugas de memoria, fallos raros y código sin usar:
+  - ventana y swapchain: se rehace si Android la invalida, y se reintenta si falla al rehacerla; antes la pantalla podía
+    quedarse negra al volver del segundo plano;
+  - sonido: si el sistema rechaza abrir el audio, se reintenta a los 2 segundos en lugar de quedarse mudo;
+  - las lecturas y escrituras de ficheros cortas o interrumpidas por el sistema se completan;
+  - `logros.bin` no se sobrescribe con una lista vacía si no se pudo leer;
+  - memoria que se perdía por cada hilo, y comprobaciones de los módulos del juego al cargarlos;
+  - se retiró código sin uso.
+- Comparada con la 1.6.0 en la misma partida, en cuatro pasadas alternadas de 8 minutos: ~30 fps de media en todas,
+  con un 11,3-15,1 % de fotogramas de más de 40 ms en la 1.7.0 frente al 12,3 % de la 1.6.0. El uso de memoria es el
+  mismo y no creció durante la prueba. Los límites conocidos están en la nota del principio, incluidos los cuelgues de
+  GPU raros (aún sin causa conocida; ninguno en esas pasadas) y el parpadeo del destello del sol.
 
 ### Novedades de v1.6.0-rp5
 

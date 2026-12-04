@@ -73,7 +73,7 @@ std::string data_path(const char* name) {
 
 struct Slot {
     VkCommandBuffer cmd = VK_NULL_HANDLE, blit = VK_NULL_HANDLE;
-    VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
+    VkSemaphore acquired = VK_NULL_HANDLE;  // la espera al presentar es la de la imagen (Window::rendered), como el real
     VkFence done = VK_NULL_HANDLE;
     bool pending = false, timed = false;
     const Chain* chain = nullptr;  // la cadena que usa este envío (no se suelta hasta que acabe)
@@ -187,7 +187,6 @@ bool FrameGen::setup() {
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if (vkAllocateCommandBuffers(c->device, &ai, cmds) != VK_SUCCESS ||
             vkCreateSemaphore(c->device, &si, nullptr, &s.acquired) != VK_SUCCESS ||
-            vkCreateSemaphore(c->device, &si, nullptr, &s.rendered) != VK_SUCCESS ||
             vkCreateFence(c->device, &fi, nullptr, &s.done) != VK_SUCCESS)
             return disable("sin memoria para los envíos"), false;
         s.cmd = cmds[0];
@@ -625,7 +624,7 @@ void FrameGen::present(Window& w, Texture* t) {
     if (pace_ok == pace_logged_) {
         pace_logged_ = !pace_ok;
         if (!pace_ok)
-            NVN_LOG("lsfg: el juego no va a 30 fps (intervalo %d, %.1f ms por frame): sin generar\n", w.present_interval, ema_);
+            NVN_LOG("lsfg: el juego no va a 30 fps (intervalo %d, %.1f ms por frame): sin generar\n", w.present_interval.load(), ema_);
     }
     if (!pace_ok) {
         skip_pace_++;
@@ -662,13 +661,18 @@ void FrameGen::present(Window& w, Texture* t) {
     if (n >= kWarmFrames) {
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, s.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) generate = true;
-        else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++;
-        else return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
+        else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++, note_swapchain_result(w, r);
+        else return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), note_swapchain_result(w, r),
+                    disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
     } else {
         warming_++;
     }
-    // Sin imagen se graba igual la copia y lo compartido: la historia sigue llena para el frame siguiente.
-    if (!record_lsfg(index, *t, n, generate) || (generate && !record_blit(s, w, image))) return;
+    // Sin imagen se graba igual la copia y lo compartido: la historia sigue llena para el frame siguiente. Si falla con
+    // una imagen ya adquirida, esa imagen no se presentará nunca: el presentador rehace el swapchain (LSFG queda apagado).
+    const auto drop_image = [&] {
+        if (generate) w.recreate = true;
+    };
+    if (!record_lsfg(index, *t, n, generate) || (generate && !record_blit(s, w, image))) return drop_image();
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
@@ -680,11 +684,12 @@ void FrameGen::present(Window& w, Texture* t) {
     si[1].commandBufferCount = 1;
     si[1].pCommandBuffers = &s.blit;
     si[1].signalSemaphoreCount = 1;
-    si[1].pSignalSemaphores = &s.rendered;
-    vkResetFences(c->device, 1, &s.done);
+    si[1].pSignalSemaphores = generate ? &w.rendered[image] : nullptr;
+    if (VkResult r = vkResetFences(c->device, 1, &s.done); r != VK_SUCCESS)
+        return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), drop_image(), disable(std::string("vkResetFences: ") + vk_result_name(r));
     gpu_check();
     if (VkResult r = vkQueueSubmit(c->queue, generate ? 2 : 1, si, s.done); r != VK_SUCCESS)
-        return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkQueueSubmit: ") + vk_result_name(r));
+        return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), drop_image(), disable(std::string("vkQueueSubmit: ") + vk_result_name(r));
     s.pending = true;
     s.timed = queries_ != VK_NULL_HANDLE;
     s.chain = chain_;
@@ -694,7 +699,7 @@ void FrameGen::present(Window& w, Texture* t) {
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &s.rendered;
+    pi.pWaitSemaphores = &w.rendered[image];
     pi.swapchainCount = 1;
     pi.pSwapchains = &w.swapchain;
     pi.pImageIndices = &image;
@@ -709,6 +714,7 @@ void FrameGen::present(Window& w, Texture* t) {
     const int64_t queued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
     gpu_check();
     VkResult r = vkQueuePresentKHR(c->queue, &pi);
+    note_swapchain_result(w, r);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
         return (r == VK_ERROR_DEVICE_LOST ? gpu_fatal(r, "LSFG") : void()), disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
     generated_++;

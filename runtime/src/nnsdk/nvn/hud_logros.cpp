@@ -57,12 +57,10 @@ struct Rgb {
     uint8_t r, g, b;
 };
 constexpr Rgb kBack{196, 191, 167};    // fondo de los menús
-constexpr Rgb kTab{180, 175, 155};     // pestaña / fila
 constexpr Rgb kTabLocked{168, 163, 144};
-// Filas de la lista como las opciones de los menús del juego (medido en el menú de pausa, 1920x1080): sin elegir, relleno
-// claro y texto oscuro; la elegida, relleno oscuro con una línea arriba y otra abajo, texto claro y la flecha a la izquierda.
-constexpr Rgb kRowOff{177, 172, 151};
-constexpr Rgb kRowOn{73, 70, 61};
+// Filas de la lista como las opciones de los menús del juego (medido en el menú de pausa, 1920x1080): sin elegir, el fondo
+// algo más oscuro (kRowOffMul) y texto oscuro; la elegida, el fondo mucho más oscuro (kRowOnMul) con una línea arriba y
+// otra abajo, texto claro y la flecha a la izquierda.
 constexpr Rgb kTextOn{214, 209, 186};
 constexpr Rgb kTextOnDim{165, 161, 142};
 constexpr Rgb kInk{67, 64, 57};        // texto y cuadros oscuros

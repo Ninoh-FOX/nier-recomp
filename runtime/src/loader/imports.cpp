@@ -78,6 +78,8 @@ bool write_thunks(std::string& err) {
     }
     if (mprotect(g_thunks, len, PROT_READ | PROT_EXEC) != 0) {
         err = std::string("mprotect de stubs: ") + strerror(errno);
+        munmap(g_thunks, len);
+        g_thunks = nullptr;
         return false;
     }
     __builtin___clear_cache(reinterpret_cast<char*>(g_thunks), reinterpret_cast<char*>(g_thunks) + len);

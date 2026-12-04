@@ -10,32 +10,34 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APK="$("$ROOT/tools/build_apk.sh")"
 
-PKG=io.github.iamwilmar.nierport
+PKG=io.github.ninohfox.nierport
 adb shell am force-stop "$PKG" 2> /dev/null || true
 adb install -r "$APK" > /dev/null
 echo "installed: $(adb shell dumpsys package "$PKG" | grep -m1 lastUpdateTime | tr -d ' ')"
 adb shell appops set "$PKG" MANAGE_EXTERNAL_STORAGE allow
-source "$ROOT/tools/datos.sh"
-# As if the folder had been chosen in the start screen: the NativeActivity reads it from there.
-adb shell "run-as $PKG sh -c 'mkdir -p files && echo $DATA > files/carpeta.txt'"
 if [ -n "${INSTALL_ONLY:-}" ]; then exit 0; fi
+source "$ROOT/tools/datos.sh"
+# adb shell joins its arguments into one command for the device's shell: paths go quoted for it.
+DATA_Q="$(printf '%q' "$DATA")"
+# As if the folder had been chosen in the start screen: the NativeActivity reads it from there (by stdin: no quoting).
+printf '%s\n' "$DATA" | adb shell "run-as $PKG sh -c 'mkdir -p files && cat > files/carpeta.txt'"
 # Without the screen on, Android gives the app no window and the game does not start.
 adb shell input keyevent KEYCODE_WAKEUP
-adb shell rm -f "$DATA/log.txt"
+adb shell rm -f "$DATA_Q/log.txt"
 adb logcat -c
 adb shell am start -n "$PKG/android.app.NativeActivity" > /dev/null && echo "started"
 
 # Wait until the game ends, crashes or the watchdog fires.
 for _ in $(seq "$(( ${SECS:-60} / 2 ))"); do
   sleep 2
-  adb shell "grep -qE 'CRASH|nnMain volvió|^error:' $DATA/log.txt 2> /dev/null" && break
+  adb shell "grep -qE 'CRASH|nnMain volvió|^error:' $DATA_Q/log.txt 2> /dev/null" && break
   adb shell pidof "$PKG" > /dev/null || break
 done
 sleep 1
 
 mkdir -p "$ROOT/work/runs"
 LOG="$ROOT/work/runs/apk-$(date +%Y%m%d-%H%M%S).log"
-adb shell cat "$DATA/log.txt" > "$LOG" 2> /dev/null || true
+adb shell cat "$DATA_Q/log.txt" > "$LOG" 2> /dev/null || true
 echo "--- logcat:" >> "$LOG"
 adb logcat -d -s NieR:V DEBUG:V libc:E AndroidRuntime:E >> "$LOG" 2> /dev/null || true
 tail -n "${TAIL:-80}" "$LOG"

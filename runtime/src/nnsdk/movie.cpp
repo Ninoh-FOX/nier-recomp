@@ -312,7 +312,12 @@ Status Decoder::Configure(MediaData* format) {
         return kError;
     }
     AMediaCodecOnAsyncNotifyCallback callbacks{on_input, on_output, on_format, on_error};
-    AMediaCodec_setAsyncNotifyCallback(codec, callbacks, impl_);
+    if (const media_status_t cb = AMediaCodec_setAsyncNotifyCallback(codec, callbacks, impl_); cb != AMEDIA_OK) {
+        // Sin sus avisos el decoder no entregaría nada: mejor un error que un vídeo que nunca avanza.
+        if (failures++ < 8) printf("[movie] AMediaCodec_setAsyncNotifyCallback: %d\n", cb);
+        AMediaCodec_delete(codec);
+        return kError;
+    }
     impl_->codec = codec;
     char* name = nullptr;
     AMediaCodec_getName(codec, &name);
@@ -347,7 +352,7 @@ Status Decoder::Reset() { return Stop(); }
 // En modo asíncrono, tras flush hay que volver a llamar a start.
 Status Decoder::Flush() {
     if (!impl_->codec) return kError;
-    AMediaCodec_flush(impl_->codec);
+    if (AMediaCodec_flush(impl_->codec) != AMEDIA_OK) return kError;
     impl_->clear_queues();
     return AMediaCodec_start(impl_->codec) == AMEDIA_OK ? kOk : kError;
 }
@@ -404,8 +409,14 @@ Status Decoder::GetOutputBuffer(int index, Buffer* out) {
     AMediaCodecBufferInfo info;
     {
         std::lock_guard lock(impl_->m);
-        info = impl_->given[index];
+        auto it = impl_->given.find(index);  // solo índices entregados por AcquireOutputBufferIndex (sin crear entradas)
+        if (it == impl_->given.end()) return kError;
+        info = it->second;
     }
+    // El rango que dice el decoder, dentro de su buffer.
+    if (info.offset < 0 || info.size < 0 || static_cast<size_t>(info.offset) > capacity ||
+        static_cast<size_t>(info.size) > capacity - static_cast<size_t>(info.offset))
+        return kError;
     if (!out->Base() || !out->Capacity()) {  // sin memoria del juego: se le da la del decoder
         out->SetDataAndCapacity(data + info.offset, info.size);
         out->SetRange(0, info.size);

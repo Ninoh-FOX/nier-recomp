@@ -61,7 +61,6 @@ uint64_t nvn::next_texture_serial() {
 void nvn::release_texture_gpu(Texture& t) { nvn::retire_texture_gpu(t); }
 nvn::Objects<nvn::DescriptorPool> nvn::g_texture_pools, nvn::g_sampler_pools;
 
-nvn::Sampler* nvn::find_sampler(const void* sampler) { return g_samplers.get(sampler); }
 
 extern "C" {
 
@@ -129,6 +128,13 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         if (pool->storage && b->offset >= 0 && static_cast<size_t>(b->offset) <= pool->size) {
             t.storage = pool->storage + b->offset;
             t.storage_size = pool->size - b->offset;
+            // DIAGNÓSTICO: la disposición calculada no cabe en lo que queda del pool (la subida leería más allá).
+            static std::atomic<int> logged{0};
+            if (t.layout.total_size() > t.storage_size && logged.fetch_add(1) < 20)
+                NVN_LOG("textura %dx%dx%d formato 0x%x target %d niveles %d (serial %llu): disposición de %zu bytes y solo "
+                        "quedan %zu en su pool\n",
+                        b->width, b->height, b->depth, b->format, b->target, b->levels,
+                        static_cast<unsigned long long>(t.serial), t.layout.total_size(), t.storage_size);
         } else {
             NVN_LOG("textura fuera de su pool: +0x%llx de 0x%zx\n", static_cast<unsigned long long>(b->offset), pool->size);
         }
@@ -149,6 +155,10 @@ void nvnTextureFinalize(void* texture) {
         t->serial = nvn::next_texture_serial();
         t->storage = nullptr;
         t->vk_failed = true;
+        // El objeto queda (las listas de comandos guardan su dirección), pero sin lo que pesa: la referencia de
+        // muestras puede ser de cientos de KB y se acumulaba con cada textura finalizada de la sesión.
+        std::vector<uint8_t>().swap(t->sample_ref);
+        std::vector<nvn::Texture::DirtyRect>().swap(t->texel_dirty);
         static std::mutex m;
         static std::vector<std::unique_ptr<nvn::Texture>> finalized;
         std::lock_guard lock(m);

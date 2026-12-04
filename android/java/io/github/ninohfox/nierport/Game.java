@@ -1,4 +1,4 @@
-package io.github.iamwilmar.nierport;
+package io.github.ninohfox.nierport;
 
 // What identifies this game in the user's files: the rest of the start screen is the same in every port.
 // Lo que distingue a este juego en los archivos del usuario: el resto de la pantalla de inicio es igual en cada port.

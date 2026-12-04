@@ -199,7 +199,10 @@ public:
             if (t >= next_report_ns_) informe_locked(t, informe, sizeof informe);
         }
         if (informe[0] && NVN_FLAG("registro")) fputs(informe, stdout);
-        if (dead_.exchange(false)) std::thread([this] { reopen(); }).detach();
+        bool again = dead_.exchange(false);
+        if (int64_t at = retry_ns_.load(); at && ahora_ns() >= at && retry_ns_.compare_exchange_strong(at, 0))
+            again = true;  // la apertura anterior falló: una sola reapertura por plazo
+        if (again) std::thread([this] { reopen(); }).detach();
         return b;
     }
 
@@ -207,9 +210,18 @@ private:
     SharedStream() {
         std::thread([this] { open(); }).detach();
     }
+    // Abrir y reabrir van de uno en uno (life_m_): un error de AAudio justo al arrancar ya no lanza una reapertura que
+    // no ve el stream recién abierto (quedaban dos vivos, los dos tirando de la cola, y uno sin cerrar nunca).
     void open() {
+        std::lock_guard life(life_m_);
+        open_locked();
+    }
+    void open_locked() {
         AAudioStreamBuilder* b = nullptr;
-        if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+        if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) {
+            retry_ns_ = ahora_ns() + kReintentoNs;
+            return;
+        }
         AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
         AAudioStreamBuilder_setChannelCount(b, kStreamChannels);
         AAudioStreamBuilder_setSampleRate(b, kSampleRate);
@@ -221,11 +233,20 @@ private:
         aaudio_result_t r = AAudioStreamBuilder_openStream(b, &s);
         AAudioStreamBuilder_delete(b);
         if (r != AAUDIO_OK) {
-            printf("[audio] AAudio openStream: %s (sigue el reloj de reserva, sin sonido)\n",
+            printf("[audio] AAudio openStream: %s (sigue el reloj de reserva, sin sonido; se reintenta)\n",
                    AAudio_convertResultToText(r));
+            retry_ns_ = ahora_ns() + kReintentoNs;
             return;
         }
         r = AAudioStream_requestStart(s);
+        if (r != AAUDIO_OK) {  // abierto pero parado: no llamaría nunca ni avisaría de error; se cierra y se reintenta
+            printf("[audio] AAudio requestStart: %s (sigue el reloj de reserva, sin sonido; se reintenta)\n",
+                   AAudio_convertResultToText(r));
+            AAudioStream_close(s);
+            retry_ns_ = ahora_ns() + kReintentoNs;
+            return;
+        }
+        retry_ns_ = 0;
         {
             // Con la ruta de baja latencia (MMAP, ráfagas de 2 ms) 40 ms sin callback es un atasco; con una ruta de
             // ráfagas largas (Bluetooth) el umbral crece para no tirar audio que AAudio sí iba a pedir.
@@ -242,6 +263,7 @@ private:
     // Desconexión (cambio de ruta, el servicio de audio reiniciado): AAudio no deja cerrar desde su callback de
     // error; lo reabre un hilo aparte, y entretanto lleva el ritmo el reloj de reserva.
     void reopen() {
+        std::lock_guard life(life_m_);
         AAudioStream* s = nullptr;
         {
             // informe_locked usa el stream con m_ tomado: que no se cierre a medias. El cierre va fuera del lock (espera a
@@ -254,7 +276,7 @@ private:
             AAudioStream_close(s);
         }
         printf("[audio] AAudio desconectado: se reabre\n");
-        open();
+        open_locked();
     }
     static void on_error(AAudioStream*, void* user, aaudio_result_t error) {
         auto* self = static_cast<SharedStream*>(user);
@@ -293,8 +315,11 @@ private:
     }
     static unsigned long long ull(uint64_t v) { return static_cast<unsigned long long>(v); }
 
+    std::mutex life_m_;  // abrir / reabrir / cerrar el stream
     std::atomic<AAudioStream*> stream_{nullptr};
     std::atomic<bool> dead_{false};
+    static constexpr int64_t kReintentoNs = 2'000'000'000;  // tras una apertura fallida
+    std::atomic<int64_t> retry_ns_{0};                     // cuándo reintentar (0: no hace falta)
     std::atomic<aaudio_result_t> last_error_{0};
     std::atomic<int64_t> last_callback_ns_{0}, max_gap_ns_{0};
     std::mutex m_;

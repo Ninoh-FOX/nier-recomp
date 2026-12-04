@@ -69,7 +69,7 @@ constexpr int kDirOpenDirs = 1, kDirOpenFiles = 2;
 
 std::mutex g_mounts_m;
 std::map<std::string, std::string> g_mounts;
-int g_logged_opens = 0;
+std::atomic<int> g_logged_opens{0};  // varios hilos abren a la vez
 
 struct File {
     int fd;
@@ -103,6 +103,21 @@ bool try_close() {
 std::string data_dir() {
     const char* env = getenv("NIER_DATA");
     return env ? env : "/sdcard/NieR";
+}
+
+// pwrite entera: reintenta si la corta una señal o escribe menos; si no avanza, errno queda puesto (ENOSPC si no lo dijo).
+bool write_all(int fd, const void* buffer, size_t size, int64_t offset) {
+    const auto* p = static_cast<const uint8_t*>(buffer);
+    while (size) {
+        const ssize_t n = pwrite(fd, p, size, offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n == 0) errno = ENOSPC;
+            return false;
+        }
+        p += n, size -= static_cast<size_t>(n), offset += n;
+    }
+    return true;
 }
 
 Result from_errno() {
@@ -299,8 +314,12 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
     std::string p = host_path(path, &save);
     int flags = (mode & kOpenWrite) ? O_RDWR : O_RDONLY;
     int fd = p.empty() ? -1 : open(p.c_str(), flags | O_CLOEXEC);
+    const int err = errno;  // antes de registrarlo: printf puede cambiarlo
     log_open(path, fd >= 0);
-    if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
+    if (fd < 0) {
+        errno = err;
+        return p.empty() ? kPathNotFound : from_errno();
+    }
     out->handle = new File{fd, mode, save};
     return ResultSuccess;
 }
@@ -309,10 +328,38 @@ void CloseFile(FileHandle h) {
     close(f->fd);
     delete f;
 }
+// Como en la Switch: se lee todo lo pedido salvo que antes se acabe el fichero. Un pread puede devolver menos de lo pedido
+// (en /sdcard, que va por FUSE) o fallar con EINTR; el juego no mira cuánto se leyó. Un error a mitad es un error (con lo
+// leído en *out), no un éxito con el resto del búfer sin rellenar.
 Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t size) {
-    ssize_t n = pread(static_cast<File*>(h.handle)->fd, buffer, size, offset);
-    if (n < 0) return from_errno();
-    if (out) *out = n;
+    const int fd = static_cast<File*>(h.handle)->fd;
+    if (offset < 0 || size > static_cast<uint64_t>(INT64_MAX - offset)) {  // fuera de rango
+        if (out) *out = 0;
+        return kTargetNotFound;
+    }
+    size_t got = 0;
+    int extra = 0;  // lecturas de más (cortas o interrumpidas)
+    while (got < size) {
+        const ssize_t n = pread(fd, static_cast<uint8_t*>(buffer) + got, size - got, offset + static_cast<int64_t>(got));
+        if (n < 0 && errno == EINTR) {
+            extra++;
+            continue;
+        }
+        if (n < 0) {
+            const int err = errno;
+            if (out) *out = got;
+            errno = err;
+            return from_errno();
+        }
+        if (n == 0) break;  // fin del fichero
+        got += static_cast<size_t>(n);
+        if (got < size) extra++;
+    }
+    static std::atomic<int> logged{0};
+    if (extra && logged.fetch_add(1) < 30)
+        printf("[fs] lectura completada en %d pasos más: %zu de %zu bytes desde %lld\n", extra, got, size,
+               static_cast<long long>(offset));
+    if (out) *out = got;
     return ResultSuccess;
 }
 Result ReadFile(FileHandle h, int64_t offset, void* buffer, size_t size) {
@@ -321,15 +368,17 @@ Result ReadFile(FileHandle h, int64_t offset, void* buffer, size_t size) {
 Result WriteFile(FileHandle h, int64_t offset, const void* buffer, size_t size, const WriteOption&) {
     auto* f = static_cast<File*>(h.handle);
     if (!(f->mode & (kOpenWrite | kOpenAppend))) return kTargetNotFound;
-    if (!f->save) return pwrite(f->fd, buffer, size, offset) == static_cast<ssize_t>(size) ? ResultSuccess : from_errno();
+    if (!f->save) return write_all(f->fd, buffer, size, offset) ? ResultSuccess : from_errno();
     std::lock_guard lock(g_save_m);
     if (g_save_closed) return kTargetNotFound;
-    save_dirty_locked(true);  // antes: una escritura corta también deja la partida a medias
-    return pwrite(f->fd, buffer, size, offset) == static_cast<ssize_t>(size) ? ResultSuccess : from_errno();
+    save_dirty_locked(true);  // antes: una escritura corta también deja la partida a medias (y la marca se queda)
+    return write_all(f->fd, buffer, size, offset) ? ResultSuccess : from_errno();
 }
+// Un fsync fallido es un error de E/S y se dice; EINVAL/ENOSYS (el sistema de ficheros no sabe sincronizar) no.
 Result FlushFile(FileHandle h) {
-    fsync(static_cast<File*>(h.handle)->fd);
-    return ResultSuccess;
+    if (fsync(static_cast<File*>(h.handle)->fd) == 0 || errno == EINVAL || errno == ENOSYS) return ResultSuccess;
+    printf("[fs] fsync: %s\n", strerror(errno));
+    return kTargetNotFound;
 }
 Result GetFileSize(int64_t* out, FileHandle h) {
     struct stat st;

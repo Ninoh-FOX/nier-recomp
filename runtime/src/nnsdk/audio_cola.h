@@ -98,7 +98,6 @@ public:
 
     size_t en_cola() const { return size_t(w_ - r_); }     // frames por tocar
     size_t marcas() const { return marcas_.size(); }       // buffers del juego sin devolver
-    uint64_t leidos() const { return r_; }
     uint64_t perdidos() const { return perdidos_; }        // frames tirados por desbordar la cola
     uint64_t cubiertos() const { return cubiertos_; }      // buffers de cebado cubiertos con audio huérfano
 

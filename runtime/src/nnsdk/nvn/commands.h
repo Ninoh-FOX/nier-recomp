@@ -222,7 +222,9 @@ struct CommandList {
 // Ejecuta en Vulkan las listas que el juego envía a la cola (executor.cpp).
 void execute(const std::vector<const CommandList*>& lists);
 // Presentar en orden con los envíos (la cola de envíos asíncrona) y soltar una lista que el juego recicla.
-void queue_present(Window& window, int index);
+// La ventana se busca por su handle del juego bajo el candado de la cola, el mismo con el que retire_window la saca:
+// un present que espera hueco no encola una ventana que se ha finalizado mientras tanto.
+void queue_present(const void* window, int index);
 void release_command_list(CommandList* list);
 // Una lista que ya no se va a reproducir (la cola ya la soltó): vuelve al pool de cmdbuf.cpp para que la
 // próxima grabación reutilice su memoria. Barato: se puede llamar con el mutex de la cola tomado (no vacía ni

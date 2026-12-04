@@ -162,8 +162,7 @@ uint64_t button_for(int32_t keycode, bool xbox) {
 
 int32_t to_stick(float v) { return static_cast<int32_t>(std::lround(std::fmax(-1.0f, std::fmin(1.0f, v)) * 32767.0f)); }
 
-uint64_t g_auto_buttons = 0;  // DEPURACIÓN: autojuego (NIER_AUTOJUEGO)
-// El jugador tocó el mando físico: el autojuego se retira para siempre (las teclas que inyecta adb vienen del
+// El jugador tocó el mando físico: el paseo automático se retira para siempre (las teclas que inyecta adb vienen del
 // dispositivo virtual, id < 0, y no cuentan).
 std::atomic<bool> g_player_took_over{false};
 void take_over(AInputEvent* event) {
@@ -179,35 +178,14 @@ void take_over(AInputEvent* event) {
                         std::fabs(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_Z, 0)) > 0.5f ||
                         std::fabs(AMotionEvent_getAxisValue(event, AMOTION_EVENT_AXIS_RZ, 0)) > 0.5f);
     if ((!key && !stick) || g_player_took_over.exchange(true)) return;
-    g_auto_buttons = 0;
-    printf("[entrada] el jugador toma el mando: autojuego desactivado\n");
+    printf("[entrada] el jugador toma el mando: paseo automático desactivado\n");
 }
 
-void publish() { g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons; }
-
-// DEPURACIÓN: con NIER_AUTOJUEGO=<segundo>, desde ese segundo mantiene R (disparo de la unidad de vuelo) y
-// mueve el stick izquierdo en zigzag, para que las pruebas lleguen lejos sin que el jugador muera.
-void* autoplay(void*) {
-    const double from = atof(getenv("NIER_AUTOJUEGO"));
-    timespec t0;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (;;) {
-        usleep(50'000);
-        timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        const double t = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
-        if (t < from) continue;
-        if (g_player_took_over) return nullptr;
-        g_auto_buttons = 1 << 7;  // R
-        g_input.sticks[0] = to_stick(0.7f * static_cast<float>(std::sin(t * 1.6)));
-        g_input.sticks[1] = to_stick(0.4f * static_cast<float>(std::sin(t * 0.7)));
-        publish();
-    }
-    return nullptr;
-}
+void publish() { g_input.buttons = g_key_buttons | g_axis_buttons; }
 
 // DEPURACIÓN: mientras exista <datos>/paseo, el personaje camina en zigzag y la cámara gira despacio (para medir el
 // mundo abierto sin el jugador). Al quitar el fichero se sueltan los sticks; tocar el mando físico lo para del todo.
+// Solo escribe los sticks (atómicos): los botones los publica únicamente el hilo de la entrada.
 void* walk(void*) {
     const std::string file = g_data + "/paseo";
     bool active = false;
@@ -219,17 +197,14 @@ void* walk(void*) {
         if (want != active) {
             active = want;
             printf("[entrada] paseo automático: %s\n", active ? "sí" : "no");
-            if (!active) {
+            if (!active)
                 for (auto& s : g_input.sticks) s = 0;
-                publish();
-            }
         }
         if (!active) continue;
         t += 0.05;
         g_input.sticks[0] = to_stick(0.6f * static_cast<float>(std::sin(t * 0.5)));
         g_input.sticks[1] = to_stick(0.9f);                                          // adelante
         g_input.sticks[2] = to_stick(0.35f * static_cast<float>(std::sin(t * 0.2)));  // la cámara barre
-        publish();
     }
     return nullptr;
 }
@@ -620,21 +595,36 @@ void on_cmd(android_app* app, int32_t cmd) {
         close_vibration();
     }
     if (cmd == APP_CMD_INIT_WINDOW && app->window) {
+        std::unique_lock lock(g_window_state.window_lock);  // ventana y serial, juntos (el presentador los lee así)
         g_window_state.window = app->window;
         if (!g_cfg.native_window) {  // la primera: arranca el juego
+            // Con su propia referencia, que dura todo el proceso: el hilo del juego la usa más tarde (nvnWindowInitialize)
+            // y un TERM_WINDOW de por medio no debe dejarle un puntero colgante.
+            ANativeWindow_acquire(app->window);
             g_cfg.native_window = app->window;
             g_window_state.serial = g_window_state.done = 1;
-            pthread_t thread;
-            pthread_create(&thread, nullptr, game_main, nullptr);
-            pthread_detach(thread);
+            lock.unlock();
+            if (pthread_t thread; pthread_create(&thread, nullptr, game_main, nullptr) == 0) {
+                pthread_detach(thread);
+            } else {  // sin hilo no hay juego: se anota y se cierra la actividad (no queda una pantalla negra)
+                __android_log_print(ANDROID_LOG_ERROR, "NieR", "no se pudo crear el hilo del juego");
+                printf("no se pudo crear el hilo del juego\n");
+                ANativeWindow_release(app->window);
+                g_cfg.native_window = nullptr;
+                ANativeActivity_finish(app->activity);
+            }
         } else {
             g_window_state.serial++;  // al volver de segundo plano: el presentador crea el swapchain en la nueva
         }
     } else if (cmd == APP_CMD_TERM_WINDOW && g_cfg.native_window) {
         // Android destruye la ventana en cuanto volvemos de aquí: el presentador tiene que soltarla antes (como mucho
         // 1,5 s, para no bloquear la app; presenta cada 33 ms).
-        g_window_state.window = nullptr;
-        const uint32_t serial = ++g_window_state.serial;
+        uint32_t serial;
+        {
+            std::lock_guard lock(g_window_state.window_lock);
+            g_window_state.window = nullptr;
+            serial = ++g_window_state.serial;
+        }
         for (int k = 0; k < 150 && g_window_state.done.load() != serial && !g_window_state.gpu_stopped; k++) usleep(10'000);
     }
     if (cmd == APP_CMD_RESUME || cmd == APP_CMD_INIT_WINDOW)
@@ -686,7 +676,7 @@ void pump(android_app* app) {
 // y se vuelven a esconder. Tiene que pedirse en el hilo de la interfaz, así que va en el aviso de foco de la actividad
 // (que el pegamento de NDK recibe en ese hilo), envuelto: cada vez que la ventana gana el foco (al abrir y al volver de
 // otra app). <datos>/con_barras_sistema (al ganar el foco): como antes.
-void (*g_glue_focus)(ANativeActivity*, int) = nullptr;
+static void (*g_glue_focus)(ANativeActivity*, int) = nullptr;
 void hide_system_bars(ANativeActivity* activity) {
     if (!g_data.empty() && access((g_data + "/con_barras_sistema").c_str(), F_OK) == 0) return;
     JNIEnv* env = activity->env;
@@ -760,11 +750,10 @@ void android_main(android_app* app) {
     setenv("NIER_TRAZA_DESDE", "94", 1);  // DEPURACIÓN: también vuelca los shaders de los draws trazados desde aquí
     setenv("NIER_VOLCAR_TRAS", "", 1);  // DEPURACIÓN: RT tras esos draws
     setenv("NIER_VOLCAR_TAM", "", 1);  // DEPURACIÓN: RT tras los draws a ese tamaño
-    setenv("NIER_AUTOJUEGO", "", 1);  // DEPURACIÓN: "150": disparo y zigzag automáticos desde el segundo 150
     setenv("NIER_TEX_SUST", "", 1);  // DEPURACIÓN
     setenv("NIER_VOLCAR_TEX", "", 1);  // DEPURACIÓN
-    setenv("NIER_TRAZA_LIGERA", "1", 1);
-    setenv("NIER_SONDA_MEMORIA", "", 1);  // DEPURACIÓN: "1": mide los límites del driver al arrancar  // DEPURACIÓN: trazas sin volcar render targets ni shaders
+    setenv("NIER_TRAZA_LIGERA", "1", 1);  // DEPURACIÓN: trazas sin volcar render targets ni shaders
+    setenv("NIER_SONDA_MEMORIA", "", 1);  // DEPURACIÓN: "1": mide los límites del driver al arrancar
     std::string log = g_data + "/log.txt";
     if (freopen(log.c_str(), "w", stdout)) {
         // Por bloques: línea a línea, cada printf era una escritura en la SD. <datos>/registro: línea a línea (para leerlo
@@ -785,16 +774,8 @@ void android_main(android_app* app) {
     g_cfg.watchdog_seconds = access((g_data + "/registro").c_str(), F_OK) == 0 ? 15 : 0;
     g_cfg.input = &g_input;
     g_cfg.window_state = &g_window_state;
-    if (const char* a = getenv("NIER_AUTOJUEGO"); a && *a) {
-        pthread_t thread;
-        pthread_create(&thread, nullptr, autoplay, nullptr);
-        pthread_detach(thread);
-    }
-    {
-        pthread_t thread;
-        pthread_create(&thread, nullptr, walk, nullptr);
-        pthread_detach(thread);
-    }
+    if (pthread_t thread; pthread_create(&thread, nullptr, walk, nullptr) == 0) pthread_detach(thread);
+    else printf("[entrada] sin hilo del paseo automático\n");  // solo de depuración: se sigue sin él
 
     start_vibrator(app);
 

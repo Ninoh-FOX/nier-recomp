@@ -62,7 +62,6 @@ VkStencilOp vk_stencil_op(int nvn);
 VkCullModeFlags vk_cull_mode(int nvn_face);
 VkPolygonMode vk_polygon_mode(int nvn);
 VkPrimitiveTopology vk_topology(int nvn_primitive);
-VkIndexType vk_index_type(int nvn);
 uint32_t index_size(int nvn);
 
 }  // namespace nvn

@@ -103,7 +103,6 @@ VkPrimitiveTopology vk_topology(int p) {
 }
 
 // NVNindexType: UNSIGNED_BYTE 0, UNSIGNED_SHORT 1, UNSIGNED_INT 2.
-VkIndexType vk_index_type(int t) { return t == 2 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16; }
 uint32_t index_size(int t) { return t == 0 ? 1 : t == 1 ? 2 : 4; }
 
 }  // namespace nvn
