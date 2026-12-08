@@ -36,6 +36,11 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.3-rp5:** fixes money (G) and EXP figures shown blank in shops, in the final price of unique items and in
+>   quest rewards. The game writes those numbers as UTF-8 and converts them to UTF-16 with two Nintendo SDK functions
+>   that the port only stubbed (they reported success without writing, so the game ended the text at length 0). The
+>   four missing `nn::util` UTF-8/UTF-16 conversion and length functions are now implemented. Shop prices show again
+>   on the RP5; the other affected figures, quest rewards included, are still to be checked on screen.
 > - **1.7.2-rp5:** the sun's lens flare can now go out when the sun is hidden behind geometry. The port runs a real
 >   Vulkan occlusion query for the game's light probes (a 4-vertex strip drawn with depth test and no colour writes,
 >   between a counter reset and its report) and writes the measured samples back to the game when the GPU finishes;
@@ -55,7 +60,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
 >   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.7.2-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.3-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -282,6 +287,18 @@ anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Lo
 principio.
 
 Capturas (Retroid Pocket 5, 1.7.2-rp5): ver *Screenshots* más arriba.
+
+### Novedades de v1.7.3-rp5
+
+- **Corrige las cifras de dinero (G) y EXP que salían vacías** en las tiendas, en el precio final de los objetos
+  únicos y en las recompensas de misión. El juego escribe esos números en UTF-8 y los pasa a UTF-16 con dos
+  funciones del SDK de Nintendo que el port solo simulaba (devolvían éxito sin escribir nada, y el juego cortaba el
+  texto con longitud 0).
+  Ahora están implementadas las cuatro funciones de conversión y de cálculo de longitud UTF-8/UTF-16 de `nn::util` que
+  faltaban.
+- Probado en una Retroid Pocket 5: los precios de la tienda vuelven a verse. Queda por comprobar en pantalla el resto
+  de cifras afectadas, incluidas las recompensas de misión. Dos ventanas de unos cuatro segundos a 30,0 fps y ningún
+  error KGSL observado durante la prueba.
 
 ### Novedades de v1.7.2-rp5
 

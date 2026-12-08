@@ -25,6 +25,7 @@ add_library(nnsdk SHARED
   src/nnsdk/swkbd.cpp
   src/nnsdk/teclado_android.cpp
   src/nnsdk/time.cpp
+  src/nnsdk/util.cpp
   src/nnsdk/nvn/buffer.cpp
   src/nnsdk/nvn/device.cpp
   src/nnsdk/nvn/cmdbuf.cpp
