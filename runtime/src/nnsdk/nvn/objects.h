@@ -57,6 +57,7 @@ struct Texture {
     // Único en toda la ejecución (nunca se reutiliza, al contrario que la dirección del objeto): clave de
     // las cachés de vistas. Cambia al reinicializar o finalizar la textura.
     uint64_t serial = 0;
+    uint64_t init_serial = 0;  // el serial de su nvnTextureInitialize (el de arriba cambia también al soltar la imagen)
     TextureDesc desc{};
     TextureLayout layout;
     uint8_t* storage = nullptr;  // memoria del juego donde están sus texels (si los sube la CPU)
@@ -71,6 +72,10 @@ struct Texture {
     bool vk_failed = false;    // no se pudo crear en Vulkan (formato sin soporte…): no reintentar
     bool mutable_format = true;  // imagen con MUTABLE_FORMAT: admite vistas con otro formato (ejecutor)
     uint64_t retry_frame = 0;  // sin memoria al crearla: no se reintenta antes de este frame
+    uint8_t oom_retries = 0;   // fallos seguidos por falta de memoria (espacia los reintentos; 0 al conseguirla)
+    uint64_t oom_freed_mark = 0;  // gpu_freed_bytes() en su último fallo por falta de memoria
+    bool reclaimed = false;    // su imagen se liberó porque otra textura ocupó su memoria (perfil: ¿se vuelve a usar?)
+    bool reclaim_protected = false;  // ya contada como protegida (perfil: imágenes, no eventos)
     bool gpu_written = false;  // ha sido render target o destino de una copia: no se sube de la CPU
     bool uploaded = false;
     // nvnTextureWriteTexels: cuántas escrituras lleva y cuántas había al subirla (si difieren, se resube). Con texels_mutex().
@@ -182,8 +187,11 @@ Program* find_program(const void* program);
 // La memoria del juego [address, address+size) se ha creado o liberado como memory pool: lo que el ejecutor guarde de
 // ese rango (copias en la GPU, caché de vértices) deja de valer. Lo aplica el ejecutor al empezar el siguiente envío.
 // Desde cualquier hilo.
-enum class MemoryEvent { PoolInitialize, PoolFinalize };
-void note_memory_event(MemoryEvent kind, uint64_t address, uint64_t size);
+// TextureStorage: una textura (serial) se ha inicializado sobre [address, address+size). NieR casi nunca finaliza sus
+// texturas: deja los objetos y reutiliza su memoria para texturas nuevas. En la Switch eso no cuesta nada (los texels
+// están en esa memoria); aquí cada una tenía su imagen de Vulkan para siempre: ~12.000 imágenes y ~3 GB a las 4 h.
+enum class MemoryEvent { PoolInitialize, PoolFinalize, TextureStorage };
+void note_memory_event(MemoryEvent kind, uint64_t address, uint64_t size, uint64_t serial = 0);
 // Traduce la etapa la primera vez que se usa (program.cpp); false si no se pudo.
 bool ensure_translated(ProgramStage& stage);
 // Geometry: el módulo para un vertex shader que escribe `previous_stores` y una topología de entrada de

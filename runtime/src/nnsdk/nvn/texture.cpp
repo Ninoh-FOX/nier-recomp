@@ -118,7 +118,7 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         *existing = nvn::Texture{};
     }
     nvn::Texture& t = existing ? *existing : nvn::g_textures.create(texture);
-    t.serial = nvn::next_texture_serial();
+    t.serial = t.init_serial = nvn::next_texture_serial();
     t.desc = *b;
     if (!nvn::format_info(b->format) || !nvn::format_info(b->format)->bytes)
         NVN_LOG("textura con formato 0x%x sin mapear: %dx%dx%d target %d niveles %d flags 0x%x\n", b->format, b->width,
@@ -138,6 +138,11 @@ nvn::Boolean nvnTextureInitialize(void* texture, const TextureDesc* b) {
         } else {
             NVN_LOG("textura fuera de su pool: +0x%llx de 0x%zx\n", static_cast<unsigned long long>(b->offset), pool->size);
         }
+    }
+    // Lo que había en esta memoria deja de valer: el ejecutor suelta la imagen de las texturas anteriores que la ocupaban.
+    if (t.storage) {
+        const size_t used = std::min(t.layout.total_size(), t.storage_size);
+        nvn::note_memory_event(nvn::MemoryEvent::TextureStorage, reinterpret_cast<uint64_t>(t.storage), used, t.serial);
     }
     if ((b->width == 1600 && b->height == 904) || (b->width == 800 && b->height == 452))  // DEPURACIÓN: vídeo
         NVN_LOG("textura de vídeo %p: %dx%d formato 0x%x flags 0x%x stride %d pool %p +0x%llx -> %p\n", texture, b->width,

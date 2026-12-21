@@ -215,7 +215,7 @@ const char* debug_var(const char* var, uint64_t frame);  // DEPURACIÓN, más ab
 // Eventos de memoria del juego (note_memory_event), de cualquier hilo, hasta que el ejecutor los aplique.
 struct MemoryEventEntry {
     MemoryEvent kind;
-    uint64_t address, size;
+    uint64_t address, size, serial;
 };
 std::mutex g_memory_events_m;
 std::vector<MemoryEventEntry> g_memory_events;
@@ -759,6 +759,9 @@ private:
     bool ensure_render_pass(bool full_area = false);
     void end_render_pass();
     bool ensure_image(Texture& t, VkCommandBuffer cmd);
+    void defer_after_oom(Texture& t);
+    bool early_retry(const Texture& t);
+    bool log_oom();  // ¿se escribe este aviso de falta de memoria? (los 20 primeros y luego uno de cada 500)
     void upload(Texture& t);
     VkImageView view(Texture& t, const TextureViewDesc& v, bool attachment);
     TextureViewDesc shader_view(const Texture& t, const TextureViewDesc& requested, uint32_t texture_type) const;
@@ -976,6 +979,12 @@ private:
     TilerOptions opt_;
     void read_flags();
     void apply_memory_events();
+    void reclaim_textures_in(const MemoryEventEntry& e);
+    // Perfil de reclaim_textures_in: imágenes soltadas por memoria pisada (y sus bytes), las protegidas por tener contenido
+    // de la GPU, las soltadas que se vuelven a crear, eventos, objetos recorridos y tiempo (total y peor evento).
+    uint64_t reclaimed_ = 0, reclaimed_bytes_ = 0, reclaim_protected_ = 0, reclaim_protected_bytes_ = 0, reclaimed_reused_ = 0;
+    uint64_t reclaim_events_ = 0, reclaim_visited_ = 0, reclaim_us_ = 0, reclaim_max_us_ = 0;
+    std::unordered_set<Texture*> imaged_;  // texturas con imagen de Vulkan (ensure_image la crea, retire_texture la suelta)
     // Lo que se está reproduciendo en run() (cada run() con su número) y el comando en curso: la mirada adelante de
     // los pases recorre lo que queda.
     const std::vector<const CommandList*>* run_lists_ = nullptr;
@@ -1032,6 +1041,9 @@ private:
     Texture* reserve(const Resource& r);
     VkSampler default_sampler_ = VK_NULL_HANDLE;
     uint32_t allocations_ = 0;
+    uint32_t oom_logs_ = 0;  // avisos de falta de memoria para texturas (escritos o no)
+    uint64_t early_frame_ = ~0ull;  // early_retry: frame y reintentos adelantados en él
+    uint32_t early_count_ = 0;
     BufferCache buffer_cache_;
     // Uniform/storage buffers ya copiados en el envío en curso: el juego no puede cambiar esa memoria
     // hasta que la GPU lo ejecute, así que varios draws que enlazan el mismo rango comparten la copia.
@@ -1588,6 +1600,7 @@ void Executor::retire_texture(Texture& t) {
         r.submit = submitted_.load(std::memory_order_relaxed) + 1;
         retired_.push_back(r);
     }
+    imaged_.erase(&t);
     t.image = VK_NULL_HANDLE;
     t.memory = {};
     t.gpu_bytes = 0;
@@ -1773,6 +1786,10 @@ void Executor::apply_memory_events() {
     }
     static int logged = 0;
     for (const MemoryEventEntry& e : events) {
+        if (e.kind == MemoryEvent::TextureStorage) {
+            reclaim_textures_in(e);
+            continue;
+        }
         size_t dropped = 0;
         // Un overlay mide menos de kStagingChunk: los que empiezan antes no llegan a este rango.
         for (auto it = overlays_.lower_bound(e.address > kStagingChunk ? e.address - kStagingChunk : 0);
@@ -1797,6 +1814,57 @@ void Executor::apply_memory_events() {
                     static_cast<unsigned long long>(e.size), dropped, forgotten);
         }
     }
+}
+
+// Una textura nueva ocupa memoria de otras anteriores (de serial menor) que el juego dejó sin Finalize: sus imágenes se
+// sueltan. El objeto sigue (comandos y pools de texturas guardan su dirección); si se vuelve a usar, ensure_image la crea
+// de nuevo y se sube desde su memoria, como en la Switch, donde su contenido es esa memoria. Las que tienen contenido
+// hecho por la GPU (render target, destino de copia, imagen de compute) no: eso no está en la memoria del juego y se
+// perdería. Con executor_mutex.
+void Executor::reclaim_textures_in(const MemoryEventEntry& e) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::lock_guard texels(texels_mutex());  // los campos de una textura recién creada se rellenan con este candado
+    reclaim_events_++;
+    // Solo las que tienen imagen (imaged_, unas mil): el registro de objetos crece toda la partida (NieR no los finaliza).
+    std::vector<Texture*> hit;
+    for (Texture* p : imaged_) {
+        Texture& o = *p;
+        reclaim_visited_++;
+        if (o.init_serial >= e.serial || !o.storage) continue;
+        const uint64_t start = reinterpret_cast<uint64_t>(o.storage);
+        const uint64_t size = std::min(o.layout.total_size(), o.storage_size);
+        if (!size || start + size <= e.address || e.address + e.size <= start) continue;
+        if (o.gpu_written || o.cleared) {  // render target, destino de copia o imagen de compute: su contenido está en la GPU
+            if (!o.reclaim_protected) {
+                o.reclaim_protected = true;
+                reclaim_protected_++;
+                reclaim_protected_bytes_ += o.gpu_bytes;
+            }
+            continue;
+        }
+        hit.push_back(p);
+    }
+    for (Texture* p : hit) {  // retire_texture la quita de imaged_: fuera del recorrido
+        Texture& o = *p;
+        reclaimed_++;
+        reclaimed_bytes_ += o.gpu_bytes;
+        retire_texture(o);
+        // Como recién inicializada sobre su memoria: vistas nuevas (serial) y se resube desde la CPU al usarla.
+        o.serial = next_texture_serial();
+        o.uploaded = false;
+        o.content_hash = 0;
+        o.texel_uploaded = 0;
+        o.checked_frame = ~uint64_t{0};
+        std::vector<uint8_t>().swap(o.sample_ref);
+        std::vector<Texture::DirtyRect>().swap(o.texel_dirty);  // se resube entera desde su memoria
+        o.oom_retries = 0;
+        o.retry_frame = 0;
+        o.oom_freed_mark = 0;
+        o.reclaimed = true;
+    }
+    const uint64_t us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    reclaim_us_ += us;
+    reclaim_max_us_ = std::max(reclaim_max_us_, us);
 }
 
 void Executor::read_flags() {
@@ -2039,9 +2107,37 @@ void Executor::apply(const Command& c) {
 
 // --- Imágenes ---
 
+// Sin memoria para una textura: el siguiente intento, cada vez más espaciado (1, 2, 4 y 8 s, luego cada 10 s a
+// 30 fps). Antes cada textura se reintentaba cada segundo para siempre, esperando cada vez a que Android liberara
+// RAM: con la memoria agotada el juego (no el menú, que no usa esas texturas) iba a tirones en ciclos de 1-2 s.
+// Un desfase de 0-7 frames por textura reparte los reintentos de las que fallaron juntas (al salir del menú). Un
+// reintento adelantado (early_retry) que falla no alarga el plazo: solo espera a la próxima liberación grande.
+void Executor::defer_after_oom(Texture& t) {
+    if (frame_ < t.retry_frame) {
+        t.oom_freed_mark = gpu_freed_bytes();
+        return;
+    }
+    static constexpr uint64_t kDelays[] = {30, 60, 120, 240, 300};
+    t.retry_frame = frame_ + kDelays[std::min<size_t>(t.oom_retries, std::size(kDelays) - 1)] + t.serial % 8;
+    t.oom_freed_mark = gpu_freed_bytes();
+    if (t.oom_retries < 255) t.oom_retries++;
+}
+
+// Antes de su plazo, una textura sin memoria se reintenta si desde su fallo se han liberado 32 MB o más; como
+// mucho 4 así por frame, para que una liberación grande no vuelva a juntar los reintentos.
+bool Executor::early_retry(const Texture& t) {
+    if (!t.oom_retries || gpu_freed_bytes() - t.oom_freed_mark < (32ull << 20)) return false;
+    if (early_frame_ != frame_) early_frame_ = frame_, early_count_ = 0;
+    if (early_count_ >= 4) return false;
+    early_count_++;
+    return true;
+}
+
+bool Executor::log_oom() { return oom_logs_++ < 20 || oom_logs_ % 500 == 0; }
+
 bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     if (t.image) return true;
-    if (t.vk_failed || frame_ < t.retry_frame) return false;
+    if (t.vk_failed || (frame_ < t.retry_frame && !early_retry(t))) return false;
     VkContext* c = vk();
     const FormatInfo* f = format_info(t.desc.format);
     if (!f || f->vk == VK_FORMAT_UNDEFINED) {
@@ -2090,34 +2186,45 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     if (t.mutable_format) ii.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     if (VkResult r = vkCreateImage(c->device, &ii, nullptr, &t.image); r != VK_SUCCESS) {
-        NVN_LOG("vkCreateImage %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(r));
         t.image = VK_NULL_HANDLE;
-        // Sin memoria (un pico al cargar una zona o una partida): como si faltara la de la imagen, se reintenta en un
-        // segundo. Antes se daba por perdida y la textura no volvía a salir hasta reiniciar la app.
-        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY) t.retry_frame = frame_ + 30;
+        // Sin memoria (un pico al cargar una zona o una partida): como si faltara la de la imagen, se reintenta más
+        // tarde. Antes se daba por perdida y la textura no volvía a salir hasta reiniciar la app.
+        const bool oom = r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!oom || log_oom()) NVN_LOG("vkCreateImage %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(r));
+        if (oom) defer_after_oom(t);
         else t.vk_failed = true;
         return false;
     }
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(c->device, t.image, &req);
-    if (!gpu_alloc(req, find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), t.memory)) {
-        NVN_LOG("sin memoria para una textura %dx%d (%u creadas; vivas %llu, %llu MB)\n", t.desc.width, t.desc.height,
-                allocations_, (unsigned long long)g_texture_gpu_images.load(), (unsigned long long)(g_texture_gpu_bytes.load() >> 20));
+    // Solo el primer intento de cada textura puede esperar a que Android libere RAM; los reintentos prueban una vez.
+    if (!gpu_alloc(req, find_memory(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), t.memory, t.oom_retries == 0)) {
+        if (log_oom())
+            NVN_LOG("sin memoria para una textura %dx%d (%u creadas; vivas %llu, %llu MB; %u fallos así)\n", t.desc.width,
+                    t.desc.height, allocations_, (unsigned long long)g_texture_gpu_images.load(),
+                    (unsigned long long)(g_texture_gpu_bytes.load() >> 20), oom_logs_);
         vkDestroyImage(c->device, t.image, nullptr);
         t.image = VK_NULL_HANDLE;
-        t.retry_frame = frame_ + 30;  // sin memoria ahora: se reintenta en un segundo, no se da por perdida
+        defer_after_oom(t);  // sin memoria ahora: se reintenta más tarde, no se da por perdida
         return false;
     }
     if (const VkResult bound = vkBindImageMemory(c->device, t.image, t.memory.memory, t.memory.offset); bound != VK_SUCCESS) {
-        NVN_LOG("vkBindImageMemory %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(bound));
+        const bool oom = bound == VK_ERROR_OUT_OF_DEVICE_MEMORY || bound == VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (!oom || log_oom())
+            NVN_LOG("vkBindImageMemory %dx%d %s: %s\n", t.desc.width, t.desc.height, f->name, vk_result_name(bound));
         if (bound == VK_ERROR_DEVICE_LOST) gpu_fatal(bound, "vkBindImageMemory");
         vkDestroyImage(c->device, t.image, nullptr);
         t.image = VK_NULL_HANDLE;
-        gpu_free(t.memory);
+        gpu_free(t.memory, false);  // no se llegó a usar: no es RAM recuperada para early_retry
         t.memory = {};
-        t.retry_frame = frame_ + 30;  // como sin memoria: se reintenta
+        defer_after_oom(t);  // como sin memoria: se reintenta
         return false;
     }
+    t.oom_retries = 0;
+    t.retry_frame = 0;
+    t.oom_freed_mark = 0;
+    if (t.reclaimed) reclaimed_reused_++, t.reclaimed = false;
+    imaged_.insert(&t);  // los objetos Texture no se destruyen nunca (finalizados y reinicializados siguen en memoria)
     t.gpu_bytes = req.size;
     g_texture_gpu_bytes += req.size;
     g_texture_gpu_images++;
@@ -4844,8 +4951,8 @@ void Executor::profile_frame() {
     scene_vp_min_w_ = 1 << 30;
     save_pipeline_cache();
     size_t blocks = 0, dedicated = 0;
-    VkDeviceSize block_bytes = 0;
-    gpu_memory_stats(&blocks, &dedicated, &block_bytes);
+    VkDeviceSize block_bytes = 0, block_used = 0;
+    gpu_memory_stats(&blocks, &dedicated, &block_bytes, &block_used);
     {  // RAM: la "memoria de GPU" del Adreno es RAM del sistema
         VkDeviceSize staging = 0;
         for (const InFlight& f : inflight_) staging += f.staging.bytes();
@@ -4867,10 +4974,17 @@ void Executor::profile_frame() {
                 (unsigned long long)(buffer_cache_.bytes() >> 20), (unsigned long long)(overlay_arena_.bytes() >> 20),
                 (unsigned long long)(block_bytes >> 20));
     }
-    NVN_LOG("perfil memoria: %llu texturas en la GPU (%llu MB; %zu bloques de %llu MB y %zu reservas propias), %zu vistas, "
-            "%zu framebuffers, %zu overlays\n",
+    NVN_LOG("perfil memoria: %llu texturas en la GPU (%llu MB; %zu bloques de %llu MB con %llu ocupados y %zu reservas propias), "
+            "%zu vistas, %zu framebuffers, %zu overlays; %u avisos de falta de memoria\n",
             (unsigned long long)g_texture_gpu_images.load(), (unsigned long long)(g_texture_gpu_bytes.load() >> 20), blocks,
-            (unsigned long long)(block_bytes >> 20), dedicated, views_.size(), framebuffers_.size(), overlays_.size());
+            (unsigned long long)(block_bytes >> 20), (unsigned long long)(block_used >> 20), dedicated, views_.size(),
+            framebuffers_.size(), overlays_.size(), oom_logs_);
+    NVN_LOG("perfil memoria pisada: %llu imágenes soltadas (%llu MB, %llu vueltas a crear), %llu protegidas por contenido de "
+            "la GPU (%llu MB); %llu altas, %llu objetos recorridos, %llu ms en total, peor %llu us\n",
+            (unsigned long long)reclaimed_, (unsigned long long)(reclaimed_bytes_ >> 20), (unsigned long long)reclaimed_reused_,
+            (unsigned long long)reclaim_protected_, (unsigned long long)(reclaim_protected_bytes_ >> 20),
+            (unsigned long long)reclaim_events_, (unsigned long long)reclaim_visited_, (unsigned long long)(reclaim_us_ / 1000),
+            (unsigned long long)reclaim_max_us_);
     NVN_LOG("perfil: %.1f ms/frame en el executor (%.1f esperando a la GPU), %.1f envíos, %.0f draws y %.1f render passes por frame\n",
             prof_run_us_ / 300.0 / 1000.0, prof_gpu_wait_us_ / 300.0 / 1000.0, prof_submits_ / 300.0,
             (draws_ - prof_draws_) / 300.0, prof_render_passes_ / 300.0);
@@ -5242,10 +5356,10 @@ bool blit_to_swapchain(Texture& texture, VkImage image, VkFormat format, VkExten
 
 std::mutex& vk_queue_mutex() { return g_queue_mutex; }
 
-void note_memory_event(MemoryEvent kind, uint64_t address, uint64_t size) {
+void note_memory_event(MemoryEvent kind, uint64_t address, uint64_t size, uint64_t serial) {
     if (!address || !size) return;
     std::lock_guard lock(g_memory_events_m);
-    g_memory_events.push_back({kind, address, size});
+    g_memory_events.push_back({kind, address, size, serial});
     g_memory_events_pending.store(true, std::memory_order_release);
 }
 

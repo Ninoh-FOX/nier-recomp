@@ -36,6 +36,29 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.4-rp5:** fixes the game turning choppy for good after a long session (reported after about four hours,
+>   on leaving the pause menu): the stutter came in 1-2 s cycles in the game, not in the menu. Two causes:
+>   - **Texture images piled up.** NieR almost never finalizes its textures: it abandons the texture objects and
+>     creates new ones over the same memory. On the Switch that costs nothing (the texels are that memory); in the
+>     port every texture also had its own Vulkan image, kept forever. In the reporting session, 12,362 of 12,500
+>     images created were still alive (about 3 GB); when allocations started failing, 13,088 were. Now, when the game creates a
+>     texture over memory that older ones were using, their images are released (not those whose content was drawn by
+>     the GPU: render targets, copy destinations, compute images). If the game uses one again, it is rebuilt from its
+>     memory, as on the Switch.
+>   - **Running out of memory stalled the frame.** A texture that could not get memory was retried every second,
+>     forever, and every try waited up to 160 ms for Android to free RAM, on the thread that submits the frame.
+>     Retries are now spaced out (about 1, 2, 4, 8 s, then every 10 s), only the first try of a texture may wait,
+>     for two seconds after an allocation failure the allocator skips its explicit waits, empty blocks are given back, textures go to the tightest free gap, and a texture
+>     is retried early when enough memory has been freed.
+>
+>   With memory exhaustion forced on purpose (a test-only build), v1.7.3 dropped to 15.8-16.7 fps with 633 ms
+>   stalls, the same symptom; this version stayed at 30 fps, and the map and minimap came back on their own once
+>   memory was available again (one 267 ms stall remained in that test). In alternating runs without forcing anything,
+>   1.7.4 and 1.7.3 performed the same (29.8-30.3 fps, worst frame 117 ms). This reduces texture memory accumulation
+>   and mitigates the recurring stutter under memory pressure; it does not claim that every leak is gone, and a full
+>   four-hour session has not been repeated yet.
+>   During the tests one GPU hang closed the game (a test build, kernel status 00E79087, the same signature as the
+>   rare hangs listed under *Known limits*); none in the final runs. Released by the maintainer's decision.
 > - **1.7.3-rp5:** fixes money (G) and EXP figures shown blank in shops, in the final price of unique items and in
 >   quest rewards. The game writes those numbers as UTF-8 and converts them to UTF-16 with two Nintendo SDK functions
 >   that the port only stubbed (they reported success without writing, so the game ended the text at length 0). The
@@ -60,7 +83,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
 >   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.7.3-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.4-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -287,6 +310,32 @@ anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Lo
 principio.
 
 Capturas (Retroid Pocket 5, 1.7.2-rp5): ver *Screenshots* más arriba.
+
+### Novedades de v1.7.4-rp5
+
+- **Corrige la ralentización permanente tras una sesión larga** (vista hacia las cuatro horas, al salir del menú de
+  pausa): el juego, no el menú, iba a tirones en ciclos de 1-2 s. Había dos causas:
+  - **Se acumulaban las imágenes de las texturas.** NieR casi nunca finaliza sus texturas: abandona los objetos y crea
+    otros nuevos sobre la misma memoria. En la Switch eso no cuesta nada (los texels son esa memoria); en el port cada
+    textura tenía además su propia imagen de Vulkan, que no se liberaba nunca. En la sesión del aviso seguían vivas
+    12.362 de las 12.500 imágenes creadas (unos 3 GB); al empezar los fallos de reserva, 13.088. Ahora, cuando el juego crea una
+    textura sobre memoria que usaban otras anteriores, se liberan sus imágenes (no las que tienen contenido dibujado por
+    la GPU: render targets, destinos de copia, imágenes de compute). Si el juego vuelve a usar alguna, se reconstruye
+    desde su memoria, como en la Switch.
+  - **Quedarse sin memoria frenaba el fotograma.** Una textura sin memoria se reintentaba cada segundo, para siempre, y
+    cada intento esperaba hasta 160 ms a que Android liberara RAM, en el hilo que envía el fotograma. Ahora los
+    reintentos se espacian (aproximadamente 1, 2, 4 y 8 s, y luego cada 10 s), solo el primer intento de cada textura
+    puede esperar, durante los dos segundos posteriores a un fallo de reserva el asignador omite sus esperas, se devuelven los bloques vacíos, cada textura va al hueco libre más ajustado
+    y se reintenta antes si se ha liberado bastante memoria.
+- Con la falta de memoria forzada a propósito (una APK solo de prueba), la v1.7.3 bajaba a 15,8-16,7 fps con parones de
+  633 ms, el mismo síntoma; esta versión se mantuvo a 30 fps, y el mapa y el minimapa volvieron solos al haber memoria
+  otra vez (en esa prueba quedó un parón de 267 ms). En pasadas alternas sin forzar nada, la 1.7.4 y la 1.7.3 rindieron
+  igual (29,8-30,3 fps, peor fotograma 117 ms). Reduce la acumulación de memoria de texturas y mitiga los tirones
+  recurrentes al agotarse la memoria; no garantiza que no quede ninguna fuga, y aún no se ha repetido una sesión
+  completa de cuatro horas.
+- Durante las pruebas un cuelgue de GPU cerró el juego (con una APK de prueba; estado del kernel 00E79087, la misma
+  firma que los cuelgues raros de la nota del principio); ninguno en las pasadas finales. Se publica por decisión del
+  autor del fork.
 
 ### Novedades de v1.7.3-rp5
 
