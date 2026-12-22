@@ -78,6 +78,7 @@ struct Texture {
     bool reclaim_protected = false;  // ya contada como protegida (perfil: imágenes, no eventos)
     bool gpu_written = false;  // ha sido render target o destino de una copia: no se sube de la CPU
     bool uploaded = false;
+    uint64_t upload_submit = 0;  // envío que la subió por última vez (reupload_after_recovery)
     // nvnTextureWriteTexels: cuántas escrituras lleva y cuántas había al subirla (si difieren, se resube). Con texels_mutex().
     uint64_t texel_writes = 0, texel_uploaded = 0;
     struct DirtyRect {  // en bloques, fin exclusivo; vacío si x1 == 0

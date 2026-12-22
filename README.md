@@ -36,6 +36,12 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   the Mama and Carrier Pod skins, fox masks and two hair ornaments) is only an unlock flag; its items are already in
 >   the game files. The port now reports it as installed and serves that flag, so they appear in *Key items* without
 >   copying anything. It can be switched off in the settings panel or with the `sin_dlc` file (applies at the next start).
+> - **1.7.5-rp5:** a GPU hang no longer has to close the game. When a batch of GPU work ran for more than two seconds,
+>   the kernel driver discarded the game's whole GPU context; Turnip reported the device as lost and the game closed.
+>   In other cases the kernel skipped the bad batch and could answer the next one with an error although it had been
+>   queued, and Turnip treated that as a loss too. The driver (26.2.8-rp5-v4) now creates a new context and carries on, and the port
+>   uploads again the textures that were on their way. What you notice is a stall of about two seconds. **The hangs
+>   themselves are not fixed**, see *Known limits*.
 > - **1.7.4-rp5:** fixes the game turning choppy for good after a long session (reported after about four hours,
 >   on leaving the pause menu): the stutter came in 1-2 s cycles in the game, not in the menu. Two causes:
 >   - **Texture images piled up.** NieR almost never finalizes its textures: it abandons the texture objects and
@@ -83,7 +89,7 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >   RESTART*. *LSFG 60 FPS* says so too, although with the DLL present when the game starts it applies live. **New package name** `io.github.ninohfox.nierport`: it installs as a separate app (see
 >   *Known limits*).
 > - **Update notices from this fork:** the version check and *Get vX.Y.Z* now look at this fork's releases, and the APK
->   reports its full version (`1.7.4-rp5`), so a newer build of the fork is noticed.
+>   reports its full version (`1.7.5-rp5`), so a newer build of the fork is noticed.
 >
 > **Measured** on the previous build, v1.5.0-rp5.3 (Retroid Pocket 5, Android 13, *Easy*, factory on foot, no
 > `registro`): 29.9-30.1 fps on average in ten runs, with 0.7-14.8 % of the frame intervals above 40 ms. No GPU hang
@@ -92,7 +98,12 @@ own ARM64 code runs directly on the device's CPU, while this project reimplement
 >
 > **Known limits**
 > - Some unevenness of frame pacing, as measured above.
-> - Rare recovered GPU hangs (the kernel reports "GPU hang", the game keeps running after a brief stall): seen
+> - Rare GPU hangs. Their cause is still open. Up to 1.7.4 about half of the logged ones closed the game (7 of 14); since
+>   1.7.5 the game is meant to stall for a moment and go on. In the final tests of 1.7.5 there was one in about an hour of play, of the
+>   kind that used to close the game, and it went on at 30 fps. Two limits: at the fourth such fault within a minute, or after 16 in
+>   a session, the driver gives up and the game closes; and something the GPU had drawn only once, right at that moment,
+>   may be left damaged until the game draws it again (not seen in the tests).
+> - Earlier notes on those hangs (the kernel reports "GPU hang", the game keeps running after a brief stall): seen
 >   with 1.6.0 and during the development of 1.7.0 (about three in four hours of repeated loading in the desert camp).
 >   Their cause is still open and being investigated. **1.7.2-rp5 is released with two of them in its final test
 >   batch.** The batch lasted about 75 minutes in all, including the tests of both versions. The kernel logged two
@@ -310,6 +321,24 @@ anterior: ver *Novedades de v1.7.0-rp5*. `sin_turnip` usa el driver de serie. Lo
 principio.
 
 Capturas (Retroid Pocket 5, 1.7.2-rp5): ver *Screenshots* más arriba.
+
+### Novedades de v1.7.5-rp5
+
+- **Un cuelgue de la GPU ya no tiene por qué cerrar el juego.** Cuando un envío a la GPU pasaba de dos segundos, el
+  kernel anulaba el contexto de GPU entero del juego; Turnip daba el dispositivo por perdido y el juego se cerraba en
+  mitad de la partida. En otros casos el kernel se saltaba el envío malo y podía responder al siguiente con un error, aunque
+  lo había aceptado, y Turnip también lo tomaba por una pérdida. Ahora el driver (26.2.8-rp5-v4) crea un contexto nuevo
+  y sigue, y el port vuelve a subir las texturas que estaban en camino. Lo que se nota es un parón de unos dos segundos.
+- **Los cuelgues en sí no están corregidos**: su causa sigue abierta. De los 14 registrados antes, 7 cerraron el juego.
+  En cerca de una hora de prueba con esta versión hubo uno, de los que lo cerraban, y el juego siguió a 30 fps con la imagen
+  correcta.
+- Con 12 cuelgues provocados a propósito (una APK solo de prueba) quieto, andando, girando, en pausa, al salir con HOME
+  y cargando la partida, el juego sobrevivió a todos y volvió a 30 fps. Con el driver sin la corrección, el primero lo
+  cerraba.
+- Límites: al cuarto fallo de este tipo en un minuto, o tras 16 en una sesión, el driver se rinde y el juego se cierra; y algo que la
+  GPU hubiera dibujado una sola vez justo en ese momento podría quedar dañado hasta que el juego lo vuelva a dibujar (no
+  se ha visto en las pruebas).
+- El rendimiento es el mismo: en pasadas alternas, 29,7-30,1 fps frente a 29,9-30,0 de la 1.7.4.
 
 ### Novedades de v1.7.4-rp5
 

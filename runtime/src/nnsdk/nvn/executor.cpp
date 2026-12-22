@@ -984,6 +984,8 @@ private:
     // de la GPU, las soltadas que se vuelven a crear, eventos, objetos recorridos y tiempo (total y peor evento).
     uint64_t reclaimed_ = 0, reclaimed_bytes_ = 0, reclaim_protected_ = 0, reclaim_protected_bytes_ = 0, reclaimed_reused_ = 0;
     uint64_t reclaim_events_ = 0, reclaim_visited_ = 0, reclaim_us_ = 0, reclaim_max_us_ = 0;
+    void reupload_after_recovery(uint32_t count);
+    uint32_t recoveries_seen_ = 0;
     std::unordered_set<Texture*> imaged_;  // texturas con imagen de Vulkan (ensure_image la crea, retire_texture la suelta)
     // Lo que se está reproduciendo en run() (cada run() con su número) y el comando en curso: la mirada adelante de
     // los pases recorre lo que queda.
@@ -1270,6 +1272,26 @@ void Executor::wait_slot(InFlight& f) {
     f.pending = false;
 }
 
+// El driver siguió tras un fallo de la GPU, pero lo que estaba en vuelo se perdió: las texturas subidas en esos envíos
+// tienen basura y nadie las volvería a subir. Se resuben desde la memoria del juego al usarlas.
+void Executor::reupload_after_recovery(uint32_t count) {
+    constexpr uint64_t kWindow = 2 * kInFlight;  // de sobra: en vuelo hay como mucho kInFlight
+    const uint64_t last = submitted_.load(std::memory_order_relaxed);
+    std::lock_guard texels(texels_mutex());
+    size_t n = 0;
+    for (Texture* t : imaged_) {
+        if (!t->uploaded || t->gpu_written || t->upload_submit + kWindow <= last) continue;
+        t->uploaded = false;
+        t->content_hash = 0;
+        t->texel_uploaded = 0;
+        t->checked_frame = ~uint64_t{0};
+        std::vector<uint8_t>().swap(t->sample_ref);
+        std::vector<Texture::DirtyRect>().swap(t->texel_dirty);
+        n++;
+    }
+    NVN_LOG("la GPU falló y el driver se ha recuperado (aviso %u): %zu texturas se vuelven a subir\n", count, n);
+}
+
 void Executor::wait_all() {
     for (int k = 1; k <= kInFlight; k++) wait_slot(inflight_[(cur_ + k) % kInFlight]);  // del más antiguo
 }
@@ -1322,6 +1344,10 @@ void Executor::begin() {
     if (const VkResult reset = vkResetCommandBuffer(cmd_, 0); reset != VK_SUCCESS) gpu_fatal(reset, "vkResetCommandBuffer");
     if (const VkResult start = vkBeginCommandBuffer(cmd_, &bi); start != VK_SUCCESS) gpu_fatal(start, "vkBeginCommandBuffer");
     recording_ = true;
+    if (const uint32_t n = gpu_recoveries(); n != recoveries_seen_) {
+        recoveries_seen_ = n;
+        reupload_after_recovery(n);
+    }
     f.stamps.clear();  // ya escritos (wait_slot) o de un envío que no se mandó
     if (f.queries) vkCmdResetQueryPool(cmd_, f.queries, 0, kStampsPerSlot);
     f.occls.clear(), f.occl_used = 0;
@@ -2378,6 +2404,7 @@ void Executor::upload(Texture& t) {
     }
     // Preparada entera (sin staging se sale antes y queda pendiente; un nivel que no cabe no cabría tampoco después).
     t.uploaded = true;
+    t.upload_submit = submitted_.load(std::memory_order_relaxed) + 1;
     t.content_hash = hash;
     t.checked_frame = frame_;
     if (eligible && !partial && skipped) {

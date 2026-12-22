@@ -32,6 +32,7 @@ const char* vk_result_name(VkResult r);
 
 bool load_vulkan(bool turnip);  // driver.cpp: antes de cualquier vk*
 void set_turnip_active(bool active);
+uint32_t gpu_recoveries();  // driver.cpp: fallos de la GPU de los que el driver se ha recuperado
 struct GpuFailed {};                                        // lo que lanza gpu_fatal
 [[noreturn]] void gpu_fatal(VkResult r, const char* where);  // apunta el fallo y lanza
 void gpu_failed_at_entry(VkResult r, const char* where);  // lo mismo, sin lanzar, desde una entrada de NVN

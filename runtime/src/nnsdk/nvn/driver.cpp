@@ -17,6 +17,7 @@ const char* const kNames[] = {
 };
 constexpr size_t kCount = sizeof kNames / sizeof kNames[0];
 bool g_turnip = false;
+uint32_t g_recoveries = 0;  // la incrementa el Turnip de la APK (RP5_GPU_RECOVERIES)
 }  // namespace
 
 extern "C" __attribute__((visibility("hidden"))) void* nvn_vk_table[kCount];
@@ -24,6 +25,7 @@ void* nvn_vk_table[kCount] = {};
 
 namespace nvn {
 bool using_turnip() { return g_turnip; }
+uint32_t gpu_recoveries() { return __atomic_load_n(&g_recoveries, __ATOMIC_ACQUIRE); }
 }  // namespace nvn
 
 namespace {
@@ -51,6 +53,10 @@ bool load_vulkan(bool turnip) {
         __system_property_get("ro.product.model", model);
         if (strcmp(model, "Retroid Pocket 5") != 0 && access((std::string(data) + "/con_turnip").c_str(), F_OK) != 0) return false;
         const std::string so = "libvulkan_rp5pr.so";
+        // El driver cuenta aquí las veces que siguió tras un fallo de la GPU con trabajo perdido (mismo proceso).
+        char counter[32];
+        snprintf(counter, sizeof counter, "%p", static_cast<void*>(&g_recoveries));
+        if (setenv("RP5_GPU_RECOVERIES", counter, 1) != 0) printf("[nvn] sin aviso de recuperaciones de la GPU\n");
         printf("[nvn] Turnip elegido: %s\n", so.c_str());
         if (access((dir + so).c_str(), R_OK) == 0)
             lib = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, nullptr, dir.c_str(), dir.c_str(),
